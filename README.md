@@ -32,7 +32,7 @@ brew install zhanba/tap/pji
 |---------|-------------|
 | `pji [QUERY]` | Fuzzy find and cd into a repository (default) |
 | `pji add <URL>` | Clone and register a repository |
-| `pji remove <URL> [-y]` | Remove a repository |
+| `pji remove [QUERY] [-y]` | Select and remove a repository |
 | `pji list [-l]` | List repositories (`-l` for detailed view) |
 | `pji scan` | Discover and add existing repositories |
 | `pji config [ROOT]` | Configure root directories |
@@ -80,9 +80,29 @@ one explicitly.
 Destructive commands still require explicit confirmation. In non-interactive
 mode, pass `--yes` for commands such as `pji remove` or `pji wt remove`.
 
+To remove a repository from a script, use a query that uniquely identifies it:
+
+```sh
+pji -n remove <QUERY> --yes
+```
+
+`QUERY` may be a repository name, `owner/repo`, URL, or path fragment. If the
+same repository exists under multiple roots, add `--root <DIR>` to disambiguate.
+Using `owner/repo` is recommended for readable, stable scripts.
+
+In interactive mode, `pji remove` opens a fuzzy repository selector. An optional
+query can pre-filter the list by repository name, owner, URL, or path, so the
+full Git URL is no longer required:
+
+```sh
+pji remove
+pji remove pji
+```
+
 ```sh
 pji -n find pji
 pji -n --root ~/pji add git@github.com:zhanba/pji.git
+pji -n remove zhanba/pji --yes
 pji -n wt add feature/login --path ../pji.worktrees/feature-login
 pji -n wt remove feature/login --yes
 ```

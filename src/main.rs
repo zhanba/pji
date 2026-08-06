@@ -41,8 +41,8 @@ enum Commands {
     },
     /// Remove a git repository
     Remove {
-        /// git repository url
-        git: String,
+        /// Optional query used to select the repository
+        query: Option<String>,
         /// Skip confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
@@ -162,8 +162,8 @@ fn main() -> anyhow::Result<()> {
             Commands::Add { git } => {
                 app.add(git.as_str())?;
             }
-            Commands::Remove { git, yes } => {
-                app.remove(git.as_str(), yes)?;
+            Commands::Remove { query, yes } => {
+                app.remove(query.as_deref(), yes)?;
             }
             Commands::List { long } => {
                 app.list(long)?;
@@ -234,4 +234,35 @@ fn terminal_is_interactive() -> bool {
     // A prompt-driven CLI needs all three streams attached: stdin for input,
     // stdout for shell handoff/output, and stderr for dialoguer prompts.
     io::stdin().is_terminal() && user_attended() && user_attended_stderr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_query_is_optional() {
+        let cli = Cli::try_parse_from(["pji", "remove"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Remove {
+                query: None,
+                yes: false
+            })
+        ));
+    }
+
+    #[test]
+    fn remove_accepts_a_short_query_and_yes() {
+        let cli = Cli::try_parse_from(["pji", "remove", "pji", "--yes"]).unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Remove {
+                query: Some(query),
+                yes: true
+            }) if query == "pji"
+        ));
+    }
 }

@@ -186,21 +186,23 @@ impl PjiApp {
         Ok(())
     }
 
-    pub fn remove(&mut self, repo_uri_str: &str, yes: bool) -> Result<()> {
-        let Some(root) = self.get_working_root()? else {
+    pub fn remove(&mut self, query: Option<&str>, yes: bool) -> Result<()> {
+        let query = query.unwrap_or("");
+        let Some(repo) = self.select_repository_to_remove(query)? else {
+            if query.is_empty() {
+                Self::warn_message("No repositories found in pji.");
+            } else {
+                Self::warn_message(&format!("No repository matched '{}'.", query));
+            }
             return Ok(());
         };
-        if !self.pji.is_repository_registered(repo_uri_str, &root)? {
-            Self::warn_message(&format!("Repository '{}' not found in pji.", repo_uri_str));
-            return Ok(());
-        }
 
-        let git = Pji::parse_git_url(repo_uri_str)?;
-        let repo_dir = Pji::repository_path(&root, &git);
         let confirmation = self.confirm_or_require_yes(
             &format!(
-                "Are you sure you want to remove the repository '{}' from disk and pji?",
-                repo_uri_str
+                "Remove repository '{}/{}' from disk and pji?\nPath: {}",
+                repo.git.owner,
+                repo.git.name,
+                repo.dir.display()
             ),
             yes,
         )?;
@@ -209,19 +211,62 @@ impl PjiApp {
             return Ok(());
         }
 
-        println!("Removing directory '{}'...", repo_dir.display());
-        remove_dir_all(&repo_dir)
-            .with_context(|| format!("failed to remove directory '{}'", repo_dir.display()))?;
-        self.pji.unregister_repository(repo_uri_str, &root)?;
+        println!("Removing directory '{}'...", repo.dir.display());
+        remove_dir_all(&repo.dir)
+            .with_context(|| format!("failed to remove directory '{}'", repo.dir.display()))?;
+        self.pji
+            .unregister_repository(&repo.git.original, &repo.root)?;
         self.pji
             .save()
             .context("failed to save pji metadata after removing repository")?;
         Self::success_message(&format!(
             "🗑️ Repository '{}' removed successfully from '{}'.",
-            repo_uri_str,
-            repo_dir.display()
+            repo.git.original,
+            repo.dir.display()
         ));
         Ok(())
+    }
+
+    fn select_repository_to_remove(&self, query: &str) -> Result<Option<Repository>> {
+        let mut repos = self.pji.repositories_by_last_opened();
+        if let Some(root) = &self.options.root {
+            repos.retain(|repo| &repo.root == root);
+        }
+        if !query.is_empty() {
+            repos.retain(|repo| Self::repo_matches(repo, query));
+        }
+
+        if repos.len() == 1 {
+            return Ok(repos.pop());
+        }
+        if !self.options.interactive {
+            return Self::select_single_repository(repos, query);
+        }
+        if repos.is_empty() {
+            return Ok(None);
+        }
+
+        let items = repos
+            .iter()
+            .map(|repo| {
+                format!(
+                    "{}/{}  {}",
+                    repo.git.owner,
+                    repo.git.name,
+                    repo.dir.display()
+                )
+            })
+            .collect::<Vec<_>>();
+        let selection = FuzzySelect::new()
+            .with_prompt("Select repository to remove")
+            .default(0)
+            .highlight_matches(true)
+            .max_length(10)
+            .items(&items)
+            .interact_opt()
+            .context("failed to select repository to remove")?;
+
+        Ok(selection.and_then(|idx| repos.get(idx).cloned()))
     }
 
     pub fn list(&mut self, long_format: bool) -> Result<()> {
