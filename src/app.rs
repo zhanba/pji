@@ -10,10 +10,11 @@ use pji::{
     StaleReport, Worktree, WorktreeList,
 };
 use std::env;
-use std::fs::{create_dir_all, remove_dir_all, remove_file};
+use std::fs::{self, create_dir_all, remove_dir_all, remove_file};
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Runtime behavior selected by CLI flags and terminal detection.
@@ -212,9 +213,16 @@ impl PjiApp {
             return Ok(());
         }
 
-        println!("Removing directory '{}'...", repo.dir.display());
-        remove_dir_all(&repo.dir)
-            .with_context(|| format!("failed to remove directory '{}'", repo.dir.display()))?;
+        if repo.dir.exists() {
+            println!("Removing directory '{}'...", repo.dir.display());
+            remove_dir_all(&repo.dir)
+                .with_context(|| format!("failed to remove directory '{}'", repo.dir.display()))?;
+        } else {
+            Self::warn_message(&format!(
+                "Directory '{}' is already missing from disk; unregistering from pji.",
+                repo.dir.display()
+            ));
+        }
         self.pji
             .unregister_repository(&repo.git.original, &repo.root)?;
         self.pji
@@ -275,9 +283,10 @@ impl PjiApp {
         if long_format {
             self.print_compact_repo_list(&repos, Self::terminal_width())?;
         } else {
-            repos.iter().for_each(|repo| {
-                println!("{}", repo.dir.display());
-            });
+            let mut out = io::stdout().lock();
+            for repo in &repos {
+                writeln!(out, "{}", repo.dir.display())?;
+            }
         }
         Ok(())
     }
@@ -286,38 +295,53 @@ impl PjiApp {
         let width = width.max(48);
         let repo_width = (width / 3).clamp(18, 34);
         let path_width = width.saturating_sub(repo_width + 11).max(12);
+        let mut out = io::stdout().lock();
 
-        println!(
+        writeln!(
+            out,
             "{:<repo_width$} {:>3} {:>5} path",
             "repo",
             "wt",
             "opens",
             repo_width = repo_width
-        );
-        println!("{}", "-".repeat(width.min(repo_width + path_width + 11)));
+        )?;
+        writeln!(out, "{}", "-".repeat(width.min(repo_width + path_width + 11)))?;
 
         for repo in repos {
             let repo_name = format!("{}/{}", repo.git.owner, repo.git.name);
-            let worktree_count = if repo.dir.exists() {
+            let worktree_count = if !repo.dir.exists() {
+                "missing".to_string()
+            } else if !Self::may_have_linked_worktrees(&repo.dir) {
+                "-".to_string()
+            } else {
                 match self.pji.list_worktrees(&repo.dir) {
                     Ok(wts) if wts.has_linked() => format!("{}", wts.count()),
                     Ok(_) | Err(PjiError::InvalidWorktree(_)) => "-".to_string(),
                     Err(err) => return Err(err).context("failed to list worktrees"),
                 }
-            } else {
-                "missing".to_string()
             };
-            println!(
+            writeln!(
+                out,
                 "{:<repo_width$} {:>3} {:>5} {}",
                 Self::truncate_middle(&repo_name, repo_width),
                 Self::truncate_middle(&worktree_count, 3),
                 repo.open_count,
                 Self::truncate_middle(&Self::repo_display_path(repo), path_width),
                 repo_width = repo_width
-            );
+            )?;
         }
 
         Ok(())
+    }
+
+    fn may_have_linked_worktrees(repo_dir: &Path) -> bool {
+        let dot_git = repo_dir.join(".git");
+        if !dot_git.is_dir() {
+            return true;
+        }
+        fs::read_dir(dot_git.join("worktrees"))
+            .ok()
+            .is_some_and(|mut entries| entries.next().is_some())
     }
 
     fn repo_display_path(repo: &Repository) -> String {
@@ -445,15 +469,17 @@ impl PjiApp {
         let report = self.pji.stale(&options);
 
         if json {
-            println!(
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
                 "{}",
                 serde_json::to_string_pretty(&report)
                     .context("failed to serialize stale report")?
-            );
+            )?;
             return Ok(());
         }
 
-        Self::print_stale_report(&report, &options);
+        Self::print_stale_report(&report, &options)?;
 
         if prune {
             self.prune_stale(&report, yes)?;
@@ -654,12 +680,18 @@ impl PjiApp {
         }
     }
 
-    fn print_stale_report(report: &StaleReport, options: &StaleOptions) {
+    fn print_stale_report(report: &StaleReport, options: &StaleOptions) -> Result<()> {
+        let mut out = io::stdout().lock();
         if report.entries.is_empty() {
-            Self::success_message(&format!(
-                "No repository has been idle for {} days or more.",
-                options.min_idle_days
-            ));
+            writeln!(
+                out,
+                "🚀 {}",
+                style(format!(
+                    "No repository has been idle for {} days or more.",
+                    options.min_idle_days
+                ))
+                .green()
+            )?;
         } else {
             let mut table = Table::new();
             let mut header = vec!["Repo", "Idle", "Ops"];
@@ -686,20 +718,21 @@ impl PjiApp {
                 row.push(Self::stale_notes(entry));
                 table.add_row(row);
             }
-            println!("{table}");
+            writeln!(out, "{table}")?;
 
             let safe = report
                 .entries
                 .iter()
                 .filter(|entry| entry.is_safe_to_remove())
                 .count();
-            println!(
+            writeln!(
+                out,
                 "\n{} of {} repositories idle for {}+ days, {} safe to remove.",
                 report.entries.len(),
                 report.scanned,
                 options.min_idle_days,
                 style(safe).green()
-            );
+            )?;
 
             if options.with_size {
                 let reclaimable: u64 = report
@@ -708,17 +741,22 @@ impl PjiApp {
                     .filter(|entry| entry.is_safe_to_remove())
                     .filter_map(|entry| entry.size_bytes)
                     .sum();
-                println!("Reclaimable: {}", Self::humanize_size(reclaimable));
+                writeln!(out, "Reclaimable: {}", Self::humanize_size(reclaimable))?;
             }
         }
 
         if !report.missing.is_empty() {
-            Self::warn_message("Registered in pji but missing from disk:");
+            writeln!(
+                out,
+                "⚠️  {}",
+                style("Registered in pji but missing from disk:").yellow()
+            )?;
             for repo in &report.missing {
-                println!("  - {}", repo.dir.display());
+                writeln!(out, "  - {}", repo.dir.display())?;
             }
-            println!("Run `pji stale --prune` to unregister them.");
+            writeln!(out, "Run `pji stale --prune` to unregister them.")?;
         }
+        Ok(())
     }
 
     /// Why the repository is listed, followed by any reason to keep it.
@@ -840,7 +878,10 @@ impl PjiApp {
     }
 
     fn find_repo(&self, prompt: &str, query: &str) -> Result<Option<Repository>> {
-        let repos = self.pji.repositories_by_frecency();
+        let mut repos = self.pji.repositories_by_frecency();
+        if let Some(root) = &self.options.root {
+            repos.retain(|repo| &repo.root == root);
+        }
         if repos.is_empty() {
             return Ok(None);
         }
@@ -1239,30 +1280,16 @@ impl PjiApp {
 
         let worktree_path = match worktree {
             Some(wt_str) => {
-                let found = worktrees
+                let matches = worktrees
                     .linked
                     .iter()
-                    .filter(|wt| {
-                        wt.path.to_string_lossy().contains(&wt_str)
-                            || wt.branch.as_deref() == Some(&wt_str)
-                    })
+                    .filter(|wt| Self::worktree_matches(wt, &wt_str))
                     .collect::<Vec<_>>();
-                match found.len() {
-                    0 => {
+                match Self::select_single_worktree(matches, &wt_str)? {
+                    Some(wt) => wt.path.clone(),
+                    None => {
                         Self::warn_message(&format!("Worktree '{}' not found.", wt_str));
                         return Ok(());
-                    }
-                    1 => found[0].path.clone(),
-                    _ => {
-                        return Err(anyhow!(
-                            "worktree '{}' matched multiple worktrees: {}",
-                            wt_str,
-                            found
-                                .iter()
-                                .map(|wt| wt.path.display().to_string())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
                     }
                 }
             }
@@ -1350,12 +1377,8 @@ impl PjiApp {
 
     fn get_cwd_repo_dir(&self) -> Option<PathBuf> {
         let cwd = env::current_dir().ok()?;
-        let git_dir = Pji::resolve_git_dir(&cwd).unwrap_or_else(|| cwd.clone());
-        if git_dir != cwd {
-            return Some(git_dir);
-        }
-
-        self.pji.resolve_repository(&cwd).map(|repo| repo.dir)
+        Pji::resolve_git_dir(&cwd)
+            .or_else(|| self.pji.resolve_repository(&cwd).map(|repo| repo.dir))
     }
 
     fn select_worktree<'a>(
@@ -1440,11 +1463,25 @@ impl PjiApp {
 
     fn repo_matches(repo: &Repository, query: &str) -> bool {
         let query = query.to_lowercase();
+        let owner_repo = format!("{}/{}", repo.git.owner, repo.git.name).to_lowercase();
         query.is_empty()
+            || owner_repo.contains(&query)
             || repo.git.owner.to_lowercase().contains(&query)
             || repo.git.name.to_lowercase().contains(&query)
             || repo.git.original.to_lowercase().contains(&query)
             || repo.dir.to_string_lossy().to_lowercase().contains(&query)
+    }
+
+    fn repo_exact_matches(repo: &Repository, query: &str) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let query = query.to_lowercase();
+        let owner_repo = format!("{}/{}", repo.git.owner, repo.git.name).to_lowercase();
+        owner_repo == query
+            || repo.git.name.to_lowercase() == query
+            || repo.git.original.to_lowercase() == query
+            || repo.dir.to_string_lossy().to_lowercase() == query
     }
 
     fn select_single_repository(repos: Vec<Repository>, query: &str) -> Result<Option<Repository>> {
@@ -1452,6 +1489,15 @@ impl PjiApp {
             0 => Ok(None),
             1 => Ok(repos.into_iter().next()),
             _ => {
+                let exact: Vec<Repository> = repos
+                    .iter()
+                    .filter(|repo| Self::repo_exact_matches(repo, query))
+                    .cloned()
+                    .collect();
+                if exact.len() == 1 {
+                    return Ok(exact.into_iter().next());
+                }
+
                 let matches = repos
                     .iter()
                     .map(|repo| repo.dir.display().to_string())
@@ -1490,6 +1536,23 @@ impl PjiApp {
             || worktree.display_name().to_lowercase().contains(&query)
     }
 
+    fn worktree_exact_matches(worktree: &Worktree, query: &str) -> bool {
+        if query.is_empty() {
+            return false;
+        }
+        let query = query.to_lowercase();
+        worktree
+            .branch
+            .as_deref()
+            .is_some_and(|branch| branch.to_lowercase() == query)
+            || worktree.path.to_string_lossy().to_lowercase() == query
+            || worktree
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_lowercase() == query)
+    }
+
     fn select_single_worktree<'a>(
         worktrees: Vec<&'a Worktree>,
         query: &str,
@@ -1498,6 +1561,15 @@ impl PjiApp {
             0 => Ok(None),
             1 => Ok(worktrees.into_iter().next()),
             _ => {
+                let exact: Vec<&'a Worktree> = worktrees
+                    .iter()
+                    .copied()
+                    .filter(|wt| Self::worktree_exact_matches(wt, query))
+                    .collect();
+                if exact.len() == 1 {
+                    return Ok(exact.into_iter().next());
+                }
+
                 let matches = worktrees
                     .iter()
                     .map(|wt| wt.path.display().to_string())
@@ -1602,5 +1674,54 @@ mod tests {
         let entries = vec![entry("unknown", vec![StaleGuard::Unknown("remote".into())])];
 
         assert!(PjiApp::unguarded(&entries).is_empty());
+    }
+
+    #[test]
+    fn exact_match_disambiguates_prefix_sharing_repositories() {
+        let pji_repo = entry("pji", vec![]).repo;
+        let pji_docs = entry("pji-docs", vec![]).repo;
+
+        let selected = PjiApp::select_single_repository(
+            vec![pji_repo.clone(), pji_docs.clone()],
+            "owner/pji",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(selected.git.name, "pji");
+
+        let selected_by_name =
+            PjiApp::select_single_repository(vec![pji_repo.clone(), pji_docs.clone()], "pji")
+                .unwrap()
+                .unwrap();
+        assert_eq!(selected_by_name.git.name, "pji");
+
+        assert!(PjiApp::select_single_repository(vec![pji_repo, pji_docs], "pj").is_err());
+    }
+
+    #[test]
+    fn exact_match_disambiguates_prefix_sharing_worktrees() {
+        let wt1 = Worktree {
+            path: PathBuf::from("/root/pji.worktrees/feat"),
+            branch: Some("feat".to_string()),
+            commit: "abc12345".to_string(),
+            is_main: false,
+            locked: false,
+            prunable: false,
+        };
+        let wt2 = Worktree {
+            path: PathBuf::from("/root/pji.worktrees/feat-2"),
+            branch: Some("feat-2".to_string()),
+            commit: "def67890".to_string(),
+            is_main: false,
+            locked: false,
+            prunable: false,
+        };
+
+        let selected = PjiApp::select_single_worktree(vec![&wt1, &wt2], "feat")
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.branch.as_deref(), Some("feat"));
+
+        assert!(PjiApp::select_single_worktree(vec![&wt1, &wt2], "fea").is_err());
     }
 }

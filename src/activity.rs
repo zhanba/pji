@@ -67,7 +67,7 @@ pub(crate) fn local_activity(repo_dir: &Path) -> LocalActivity {
 }
 
 /// Resolve the git directory for a repository, following the `gitdir:` pointer
-/// used by linked worktrees.
+/// used by linked worktrees (both absolute and relative paths).
 fn git_dir(repo_dir: &Path) -> Option<PathBuf> {
     let dot_git = repo_dir.join(".git");
     if dot_git.is_dir() {
@@ -76,7 +76,12 @@ fn git_dir(repo_dir: &Path) -> Option<PathBuf> {
 
     let content = fs::read_to_string(&dot_git).ok()?;
     let gitdir = content.trim().strip_prefix("gitdir: ")?;
-    Some(PathBuf::from(gitdir))
+    let path = PathBuf::from(gitdir);
+    if path.is_relative() {
+        Some(repo_dir.join(path))
+    } else {
+        Some(path)
+    }
 }
 
 fn file_modified_at(path: &Path) -> Option<DateTime<Utc>> {
@@ -277,5 +282,20 @@ mod tests {
     #[test]
     fn last_activity_is_none_without_any_signal() {
         assert_eq!(LocalActivity::default().last_activity(), None);
+    }
+
+    #[test]
+    fn resolves_relative_gitdir_pointer() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pji-activity-gitdir-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".git"), "gitdir: ../repo/.git/worktrees/wt1\n").unwrap();
+
+        assert_eq!(git_dir(&dir), Some(dir.join("../repo/.git/worktrees/wt1")));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

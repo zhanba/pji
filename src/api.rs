@@ -1,5 +1,5 @@
 use crate::{
-    activity::{self, LocalActivity},
+    activity,
     config::{PjiConfig, PjiMetadata},
     constant::DEFAULT_STALE_IDLE_DAYS,
     error::PjiError,
@@ -15,6 +15,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Protocol {
@@ -87,7 +89,7 @@ impl Repository {
                     self.git.owner, self.git.name, pr
                 )),
                 None => Some(format!(
-                    "https://github.com/{}/{}/pull",
+                    "https://github.com/{}/{}/pulls",
                     self.git.owner, self.git.name
                 )),
             },
@@ -332,7 +334,9 @@ impl Pji {
             return Err(PjiError::RepositoryAlreadyRegistered(repo.dir));
         }
 
-        std::fs::create_dir_all(&repo.dir)?;
+        if let Some(parent) = repo.dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let output = Command::new("git")
             .args(["clone", &repo.git_uri.uri])
             .arg(&repo.dir)
@@ -407,9 +411,10 @@ impl Pji {
     fn stale_at(&self, options: &StaleOptions, now: DateTime<Utc>) -> StaleReport {
         let repos = self.repositories();
         let scanned = repos.len();
-        let mut entries = Vec::new();
         let mut missing = Vec::new();
+        let mut idle_candidates = Vec::new();
 
+        // Stage 1: pure filesystem probe across every registered repository.
         for repo in repos {
             if !repo.dir.exists() {
                 missing.push(repo);
@@ -421,53 +426,71 @@ impl Pji {
                 continue;
             }
 
-            // The last commit can only make a repository look *newer*, so
-            // consulting it here can drop false positives but never hide a
-            // genuinely stale repository.
-            let last_activity =
-                later_of(local.last_activity(), activity::last_commit_at(&repo.dir));
+            idle_candidates.push((repo, local));
+        }
+
+        // Stage 2: consult git's last commit in parallel to drop false positives
+        // before sorting and applying `--limit`.
+        let last_commits = parallel_map(&idle_candidates, |(repo, _)| {
+            activity::last_commit_at(&repo.dir)
+        });
+
+        let mut candidates = Vec::new();
+        for ((repo, local), commit_at) in idle_candidates.into_iter().zip(last_commits) {
+            let last_activity = later_of(local.last_activity(), commit_at);
             if is_recently_active(last_activity, now, options.min_idle_days) {
                 continue;
             }
 
-            entries.push(self.stale_entry(repo, &local, last_activity, now, options));
+            let days = idle_days(last_activity, now);
+            let clone_only = local.is_clone_only();
+            candidates.push(StaleCandidate {
+                repo,
+                ops: local.ops,
+                clone_only,
+                last_activity,
+                idle_days: days,
+            });
         }
 
-        entries.sort_by(|a, b| {
+        candidates.sort_by(|a, b| {
             b.clone_only
                 .cmp(&a.clone_only)
-                .then(stale_rank(b).cmp(&stale_rank(a)))
+                .then(b.rank().cmp(&a.rank()))
+                .then_with(|| a.repo.dir.cmp(&b.repo.dir))
         });
         if let Some(limit) = options.limit {
-            entries.truncate(limit);
+            candidates.truncate(limit);
         }
+
+        // Stage 3: run safety guards and optional disk size walk in parallel,
+        // and only for the entries that survived `--limit`.
+        let details = parallel_map(&candidates, |candidate| {
+            let guards = collect_guards(&candidate.repo.dir, candidate.last_activity.is_some());
+            let size_bytes = options
+                .with_size
+                .then(|| activity::dir_size(&candidate.repo.dir));
+            (guards, size_bytes)
+        });
+
+        let entries = candidates
+            .into_iter()
+            .zip(details)
+            .map(|(candidate, (guards, size_bytes))| StaleEntry {
+                repo: candidate.repo,
+                last_activity: candidate.last_activity,
+                idle_days: candidate.idle_days,
+                ops: candidate.ops,
+                clone_only: candidate.clone_only,
+                size_bytes,
+                guards,
+            })
+            .collect();
 
         StaleReport {
             entries,
             missing,
             scanned,
-        }
-    }
-
-    fn stale_entry(
-        &self,
-        repo: Repository,
-        local: &LocalActivity,
-        last_activity: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
-        options: &StaleOptions,
-    ) -> StaleEntry {
-        let size_bytes = options.with_size.then(|| activity::dir_size(&repo.dir));
-        let guards = collect_guards(&repo.dir, last_activity.is_some());
-
-        StaleEntry {
-            idle_days: idle_days(last_activity, now),
-            last_activity,
-            ops: local.ops,
-            clone_only: local.is_clone_only(),
-            size_bytes,
-            guards,
-            repo,
         }
     }
 
@@ -685,10 +708,58 @@ fn later_of(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTi
     }
 }
 
-/// Sort key: longest idle first, with unreadable repositories at the very top
-/// since they need attention the most.
-fn stale_rank(entry: &StaleEntry) -> i64 {
-    entry.idle_days.unwrap_or(i64::MAX)
+struct StaleCandidate {
+    repo: Repository,
+    ops: usize,
+    clone_only: bool,
+    last_activity: Option<DateTime<Utc>>,
+    idle_days: Option<i64>,
+}
+
+impl StaleCandidate {
+    /// Sort key: longest idle first, with unreadable repositories at the very top
+    /// since they need attention the most.
+    fn rank(&self) -> i64 {
+        self.idle_days.unwrap_or(i64::MAX)
+    }
+}
+
+/// Map `items` in parallel with a bounded worker pool while preserving order.
+fn parallel_map<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(items.len());
+    let next_index = AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<R>>> =
+        (0..items.len()).map(|_| std::sync::Mutex::new(None)).collect();
+
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                let value = f(&items[idx]);
+                *results[idx].lock().unwrap() = Some(value);
+            });
+        }
+    });
+
+    results
+        .into_iter()
+        .map(|slot| slot.into_inner().unwrap().unwrap())
+        .collect()
 }
 
 /// Run the safety checks that must pass before a repository can be deleted.
@@ -720,12 +791,14 @@ fn collect_guards(repo_dir: &Path, has_activity_signal: bool) -> Vec<StaleGuard>
         None => guards.push(StaleGuard::Unknown("remote".to_string())),
     }
 
-    match list_worktrees(&repo_dir.to_path_buf()) {
-        Ok(Some(worktrees)) if worktrees.has_linked() => {
-            guards.push(StaleGuard::LinkedWorktrees(worktrees.linked.len()))
+    if worktree::may_have_linked_worktrees(repo_dir) {
+        match list_worktrees(&repo_dir.to_path_buf()) {
+            Ok(Some(worktrees)) if worktrees.has_linked() => {
+                guards.push(StaleGuard::LinkedWorktrees(worktrees.linked.len()))
+            }
+            Ok(_) => {}
+            Err(_) => guards.push(StaleGuard::Unknown("worktree".to_string())),
         }
-        Ok(_) => {}
-        Err(_) => guards.push(StaleGuard::Unknown("worktree".to_string())),
     }
 
     guards
@@ -977,5 +1050,39 @@ mod tests {
         assert_eq!(StaleGuard::LinkedWorktrees(1).label(), "1 worktree");
         assert_eq!(StaleGuard::LinkedWorktrees(2).label(), "2 worktrees");
         assert_eq!(StaleGuard::Unknown("dirty".to_string()).label(), "dirty?");
+    }
+
+    #[test]
+    fn github_urls_use_pulls_for_pr_list_and_pull_for_specific_pr() {
+        let repo = repository(1, Utc::now());
+
+        assert_eq!(
+            repo.home_url().as_deref(),
+            Some("https://github.com/zhanba/pji")
+        );
+        assert_eq!(
+            repo.pull_request_url(None).as_deref(),
+            Some("https://github.com/zhanba/pji/pulls")
+        );
+        assert_eq!(
+            repo.pull_request_url(Some(42)).as_deref(),
+            Some("https://github.com/zhanba/pji/pull/42")
+        );
+        assert_eq!(
+            repo.issue_url(None).as_deref(),
+            Some("https://github.com/zhanba/pji/issues")
+        );
+        assert_eq!(
+            repo.issue_url(Some(7)).as_deref(),
+            Some("https://github.com/zhanba/pji/issues/7")
+        );
+    }
+
+    #[test]
+    fn parallel_map_preserves_input_order() {
+        let items: Vec<usize> = (0..32).collect();
+        let doubled = parallel_map(&items, |x| x * 2);
+
+        assert_eq!(doubled, items.into_iter().map(|x| x * 2).collect::<Vec<_>>());
     }
 }

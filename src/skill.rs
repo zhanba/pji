@@ -5,6 +5,7 @@ use directories::UserDirs;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const SKILL_NAME: &str = "pji";
@@ -151,7 +152,8 @@ enum UninstallOutcome {
 pub fn run(args: SkillArgs, interactive: bool) -> Result<()> {
     match args.command {
         SkillCommands::Show => {
-            print!("{BUNDLED_SKILL_MD}");
+            let mut out = io::stdout().lock();
+            write!(out, "{BUNDLED_SKILL_MD}")?;
             Ok(())
         }
         SkillCommands::Install { target, force } => {
@@ -198,16 +200,17 @@ pub fn run(args: SkillArgs, interactive: bool) -> Result<()> {
         }
         SkillCommands::Path { target } => {
             let paths = resolve_skill_files(&target)?;
+            let mut out = io::stdout().lock();
             for file in paths {
                 if !interactive {
-                    println!("{}", file.display());
+                    writeln!(out, "{}", file.display())?;
                 } else {
                     let status = match inspect_skill_file(&file, BUNDLED_SKILL_MD) {
                         SkillStatus::Installed => style("installed").green(),
                         SkillStatus::Outdated => style("outdated").yellow(),
                         SkillStatus::NotInstalled => style("not installed").dim(),
                     };
-                    println!("{}  ({status})", file.display());
+                    writeln!(out, "{}  ({status})", file.display())?;
                 }
             }
             Ok(())

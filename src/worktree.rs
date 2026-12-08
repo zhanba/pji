@@ -192,6 +192,21 @@ pub(crate) fn is_linked_worktree(dir: &Path) -> bool {
     git_path.is_file()
 }
 
+/// Fast filesystem check for whether a standard repository may have linked worktrees.
+///
+/// Returns `false` when `.git` is a directory whose `worktrees/` subdirectory is
+/// missing or empty, allowing callers to skip spawning `git worktree list`.
+pub(crate) fn may_have_linked_worktrees(repo_dir: &Path) -> bool {
+    let dot_git = repo_dir.join(".git");
+    if !dot_git.is_dir() {
+        return true;
+    }
+    let worktrees_dir = dot_git.join("worktrees");
+    std::fs::read_dir(worktrees_dir)
+        .ok()
+        .is_some_and(|mut entries| entries.next().is_some())
+}
+
 /// Get the main repository path from a worktree directory
 ///
 /// For a linked worktree, this reads the `.git` file and follows the gitdir reference.
@@ -207,9 +222,15 @@ pub(crate) fn get_main_repo_from_worktree(worktree_dir: &Path) -> Option<PathBuf
     if git_path.is_file() {
         // This is a linked worktree, read the .git file
         let content = std::fs::read_to_string(&git_path).ok()?;
-        // Format: "gitdir: /path/to/main/.git/worktrees/name"
+        // Format: "gitdir: /path/to/main/.git/worktrees/name" (or relative path in Git 2.48+)
         let gitdir = content.trim().strip_prefix("gitdir: ")?;
-        let gitdir_path = PathBuf::from(gitdir);
+        let raw_path = PathBuf::from(gitdir);
+        let gitdir_path = if raw_path.is_relative() {
+            let joined = worktree_dir.join(raw_path);
+            std::fs::canonicalize(&joined).unwrap_or(joined)
+        } else {
+            raw_path
+        };
 
         // Navigate up from .git/worktrees/name to the main repo
         // .git/worktrees/name -> .git/worktrees -> .git -> repo
@@ -240,24 +261,7 @@ pub(crate) fn add_worktree(
     base_branch: Option<&str>,
 ) -> Result<PathBuf, String> {
     // Determine worktree path
-    let worktree_path = match path {
-        Some(p) => p,
-        None => {
-            // Default: {repo}.worktrees/{branch}
-            let repo_name = repo_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("repo");
-            let worktrees_dir = repo_dir
-                .parent()
-                .ok_or("Cannot determine parent directory")?
-                .join(format!("{}.worktrees", repo_name));
-
-            // Sanitize branch name for filesystem
-            let safe_branch = branch.replace('/', "-");
-            worktrees_dir.join(&safe_branch)
-        }
-    };
+    let worktree_path = path.unwrap_or_else(|| get_default_worktree_path(repo_dir, branch));
 
     // Build the git worktree add command
     let mut cmd = Command::new("git");
