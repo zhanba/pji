@@ -36,6 +36,7 @@ brew install zhanba/tap/pji
 | `pji list [-l]` | List repositories (`-l` for compact table with worktrees and open counts) |
 | `pji scan` | Discover and add existing repositories |
 | `pji stale [OPTIONS]` | Find (and optionally prune) repositories with no recent git activity |
+| `pji skill <SUBCOMMAND>` | Show, install, or uninstall the bundled AI agent skill |
 | `pji config [ROOT]` | Configure root directories |
 | `pji clean` | Remove pji metadata and config |
 
@@ -70,6 +71,40 @@ pji -n stale --prune --yes   # Non-interactively delete only unguarded stale rep
 ```
 
 Before deleting, `pji stale` checks safety guards (`dirty`, `unpushed`, `no-remote`, linked worktrees, or unreadable checks). Guarded repositories are never auto-selected or deleted by `--prune --yes`.
+
+### Agent Skill (`pji skill`)
+
+`pji` ships an [Agent Skill](https://agentskills.io) (`skills/pji/SKILL.md`) that teaches AI coding agents (Claude Code, Codex, Cursor, Antigravity, OpenCode, etc.) how to use `pji` reliably in non-interactive mode—locating repositories, cloning into organized roots, managing worktrees, auditing stale repos with `--json`, and using the Rust library API.
+
+Choose whichever installation method fits your workflow:
+
+**1. Via the built-in CLI (bundled in the `pji` binary, no Node/network needed):**
+
+```sh
+# Install to the universal Agent Skills directory (~/.agents/skills/pji/SKILL.md)
+pji skill install
+
+# Target specific agents (claude, codex, cursor, antigravity, agents, or all)
+pji skill install --agent claude --agent codex
+pji skill install --agent all
+
+# Install into the current project (e.g. .agents/skills/pji/SKILL.md)
+pji skill install --project
+
+# Install into a custom skills directory (<DIR>/pji/SKILL.md)
+pji skill install --dir ./my-skills
+
+# Inspect bundled skill, check status/paths, or uninstall
+pji skill show
+pji skill path --agent all
+pji skill uninstall --agent all
+```
+
+**2. Via `skills` CLI (directly from GitHub, works before installing `pji`):**
+
+```sh
+npx skills add zhanba/pji
+```
 
 ### Non-Interactive Mode
 

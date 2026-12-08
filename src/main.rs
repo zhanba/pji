@@ -4,8 +4,10 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 mod app;
+mod skill;
 
 use app::{AppOptions, PjiApp};
+use skill::SkillArgs;
 
 /// A CLI for managing, finding, and opening Git repositories.
 #[derive(Debug, Parser)]
@@ -84,6 +86,8 @@ enum Commands {
     /// Manage git worktrees
     #[command(alias = "wt")]
     Worktree(WorktreeArgs),
+    /// Show, install, or uninstall the pji AI agent skill
+    Skill(SkillArgs),
 }
 
 #[derive(Debug, Args)]
@@ -169,8 +173,14 @@ struct OpenHomeArgs {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let interactive = !cli.non_interactive && terminal_is_interactive();
+
+    if let Some(Commands::Skill(args)) = cli.command {
+        return skill::run(args, interactive);
+    }
+
     let app_options = AppOptions {
-        interactive: !cli.non_interactive && terminal_is_interactive(),
+        interactive,
         root: cli.root,
     };
     let mut app = PjiApp::new(app_options)?;
@@ -251,6 +261,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            Commands::Skill(_) => unreachable!("handled before initializing PjiApp"),
         },
         None => {
             // Default to find command when no subcommand is provided
@@ -307,5 +318,38 @@ mod tests {
                 yes: true
             }) if query == "pji"
         ));
+    }
+
+    #[test]
+    fn skill_install_accepts_multiple_agents_and_project_flag() {
+        let cli = Cli::try_parse_from([
+            "pji", "skill", "install", "-a", "claude", "-a", "codex", "--project", "--force",
+        ])
+        .unwrap();
+
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Skill(SkillArgs {
+                command: skill::SkillCommands::Install {
+                    target: skill::SkillTargetArgs {
+                        agents,
+                        project: true,
+                        dir: None,
+                    },
+                    force: true,
+                }
+            })) if agents == vec![skill::SkillAgent::Claude, skill::SkillAgent::Codex]
+        ));
+    }
+
+    #[test]
+    fn skill_dir_conflicts_with_agent_and_project() {
+        assert!(
+            Cli::try_parse_from(["pji", "skill", "install", "--dir", "/tmp", "--agent", "claude"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["pji", "skill", "install", "--dir", "/tmp", "--project"]).is_err()
+        );
     }
 }
