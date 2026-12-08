@@ -30,11 +30,12 @@ brew install zhanba/tap/pji
 
 | Command | Description |
 |---------|-------------|
-| `pji [QUERY]` | Fuzzy find and cd into a repository (default) |
+| `pji [QUERY]` | Fuzzy find and cd into a repository (default, ranked by frecency) |
 | `pji add <URL>` | Clone and register a repository |
 | `pji remove [QUERY] [-y]` | Select and remove a repository |
-| `pji list [-l]` | List repositories (`-l` for detailed view) |
+| `pji list [-l]` | List repositories (`-l` for compact table with worktrees and open counts) |
 | `pji scan` | Discover and add existing repositories |
+| `pji stale [OPTIONS]` | Find (and optionally prune) repositories with no recent git activity |
 | `pji config [ROOT]` | Configure root directories |
 | `pji clean` | Remove pji metadata and config |
 
@@ -55,6 +56,20 @@ brew install zhanba/tap/pji
 | `pji wt list` | List all worktrees |
 | `pji wt remove [WORKTREE] [-y]` | Remove a worktree |
 | `pji wt prune` | Clean up stale worktree info |
+
+### Stale Repositories (`pji stale`)
+
+Find repositories that have had no git activity for a given number of days (default: `180`), ranked with clone-only repositories first and longest idle first:
+
+```sh
+pji stale                    # Idle for 180+ days
+pji stale -d 90 -l 20 --size # Custom idle threshold, limit, and disk size
+pji stale --json             # Machine-readable JSON report
+pji stale --prune            # Interactively select and delete stale repos
+pji -n stale --prune --yes   # Non-interactively delete only unguarded stale repos
+```
+
+Before deleting, `pji stale` checks safety guards (`dirty`, `unpushed`, `no-remote`, linked worktrees, or unreadable checks). Guarded repositories are never auto-selected or deleted by `--prune --yes`.
 
 ### Non-Interactive Mode
 
@@ -117,14 +132,15 @@ library callers should make their own selection and confirmation decisions.
 The API is split into a few groups:
 
 - State: `Pji::load`, `Pji::save`, `Pji::roots`, `Pji::add_root`,
-  `Pji::repositories`, and `Pji::repositories_by_last_opened` read and write
-  pji's config and metadata.
+  `Pji::repositories`, `Pji::repositories_by_last_opened`, and
+  `Pji::repositories_by_frecency` read and write pji's config and metadata.
 - Repository helpers: `GitUrl::parse`, `Pji::parse_git_url`, and
   `Pji::repository_path` parse URLs and compute pji's on-disk layout without
   running git.
 - Repository operations: `clone_repository`, `unregister_repository`,
-  `is_repository_registered`, `find_repositories`, `scan`, `resolve_repository`,
-  and `mark_repository_opened` manage repository metadata and discovery.
+  `is_repository_registered`, `find_repositories`, `scan`, `stale`,
+  `resolve_repository`, `record_open`, and `mark_repository_opened` manage
+  repository metadata, activity analysis, and discovery.
 - Worktree operations: `list_worktrees`, `default_worktree_path`,
   `add_worktree`, `remove_worktree`, `prune_worktrees`, `local_branches`, and
   `remote_branches` wrap git worktree and branch commands.

@@ -1,5 +1,7 @@
 use crate::{
+    activity::{self, LocalActivity},
     config::{PjiConfig, PjiMetadata},
+    constant::DEFAULT_STALE_IDLE_DAYS,
     error::PjiError,
     repo::{GitProtocol, GitURI, PjiRepo},
     util::{list_dir, parse_git_url, try_get_repo_from_dir},
@@ -46,6 +48,8 @@ pub struct Repository {
     pub root: PathBuf,
     pub created_at: DateTime<Utc>,
     pub last_opened_at: DateTime<Utc>,
+    /// How often the repository was opened through pji.
+    pub open_count: u64,
 }
 
 impl Repository {
@@ -103,6 +107,94 @@ pub struct ScanReport {
 pub struct ScanIssue {
     pub path: PathBuf,
     pub message: String,
+}
+
+/// Filters for [`Pji::stale`].
+#[derive(Debug, Clone)]
+pub struct StaleOptions {
+    /// Minimum number of idle days before a repository is reported.
+    pub min_idle_days: i64,
+    /// Maximum number of entries to return, applied after sorting.
+    pub limit: Option<usize>,
+    /// Measure on-disk size. This walks every file, so it is opt-in.
+    pub with_size: bool,
+}
+
+impl Default for StaleOptions {
+    fn default() -> Self {
+        Self {
+            min_idle_days: DEFAULT_STALE_IDLE_DAYS,
+            limit: None,
+            with_size: false,
+        }
+    }
+}
+
+/// A reason to keep a repository even though it looks unused.
+///
+/// Guards never remove an entry from the report; they annotate it, so that
+/// deleting the repository is an informed decision rather than a surprise.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "kebab-case")]
+pub enum StaleGuard {
+    /// The working tree has uncommitted changes.
+    Dirty,
+    /// Commits exist locally that no remote has.
+    Unpushed(usize),
+    /// No remote is configured, so the local copy is the only copy.
+    NoRemote,
+    /// Linked worktrees still point at this repository.
+    LinkedWorktrees(usize),
+    /// A safety check could not be completed; treat the repository as unsafe.
+    Unknown(String),
+}
+
+impl StaleGuard {
+    /// Short human-readable form used in table output.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Dirty => "dirty".to_string(),
+            Self::Unpushed(count) => format!("{count} unpushed"),
+            Self::NoRemote => "no-remote".to_string(),
+            Self::LinkedWorktrees(1) => "1 worktree".to_string(),
+            Self::LinkedWorktrees(count) => format!("{count} worktrees"),
+            Self::Unknown(check) => format!("{check}?"),
+        }
+    }
+}
+
+/// One repository that has shown no activity for at least the configured period.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaleEntry {
+    pub repo: Repository,
+    /// Most recent activity found across all signals, if any was found.
+    pub last_activity: Option<DateTime<Utc>>,
+    /// Days since `last_activity`. `None` when no signal could be read at all.
+    pub idle_days: Option<i64>,
+    /// Number of HEAD reflog entries, i.e. how much the repository was used.
+    pub ops: usize,
+    /// The reflog holds only the initial clone: the repository was never worked in.
+    pub clone_only: bool,
+    pub size_bytes: Option<u64>,
+    pub guards: Vec<StaleGuard>,
+}
+
+impl StaleEntry {
+    /// True when no guard objected, meaning nothing would be lost by deleting
+    /// the local copy.
+    pub fn is_safe_to_remove(&self) -> bool {
+        self.guards.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaleReport {
+    /// Stale repositories, clone-only first, then longest idle first.
+    pub entries: Vec<StaleEntry>,
+    /// Repositories registered in pji whose directory no longer exists.
+    pub missing: Vec<Repository>,
+    /// How many registered repositories were examined.
+    pub scanned: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -176,7 +268,23 @@ impl Pji {
 
     pub fn repositories_by_last_opened(&self) -> Vec<Repository> {
         let mut repos = self.repositories();
-        repos.sort_by(|a, b| b.last_opened_at.cmp(&a.last_opened_at));
+        repos.sort_by_key(|repo| std::cmp::Reverse(repo.last_opened_at));
+        repos
+    }
+
+    /// Repositories ordered by frecency: often-opened repositories rank high,
+    /// but only while they are also recent.
+    pub fn repositories_by_frecency(&self) -> Vec<Repository> {
+        self.repositories_by_frecency_at(Utc::now())
+    }
+
+    fn repositories_by_frecency_at(&self, now: DateTime<Utc>) -> Vec<Repository> {
+        let mut repos = self.repositories();
+        repos.sort_by(|a, b| {
+            frecency(b, now)
+                .total_cmp(&frecency(a, now))
+                .then(b.last_opened_at.cmp(&a.last_opened_at))
+        });
         repos
     }
 
@@ -282,6 +390,87 @@ impl Pji {
         })
     }
 
+    /// Report repositories that show no sign of activity.
+    ///
+    /// Activity is read from git itself (`.git/HEAD` mtime, the HEAD reflog and
+    /// the last commit) rather than from pji's own counters, so the result is
+    /// retroactive and also covers repositories entered without pji.
+    ///
+    /// Probing is staged for speed: every repository gets the cheap
+    /// filesystem-only check, and only those that already look idle pay for
+    /// the `git` subprocesses behind the last-commit lookup and the safety
+    /// guards.
+    pub fn stale(&self, options: &StaleOptions) -> StaleReport {
+        self.stale_at(options, Utc::now())
+    }
+
+    fn stale_at(&self, options: &StaleOptions, now: DateTime<Utc>) -> StaleReport {
+        let repos = self.repositories();
+        let scanned = repos.len();
+        let mut entries = Vec::new();
+        let mut missing = Vec::new();
+
+        for repo in repos {
+            if !repo.dir.exists() {
+                missing.push(repo);
+                continue;
+            }
+
+            let local = activity::local_activity(&repo.dir);
+            if is_recently_active(local.last_activity(), now, options.min_idle_days) {
+                continue;
+            }
+
+            // The last commit can only make a repository look *newer*, so
+            // consulting it here can drop false positives but never hide a
+            // genuinely stale repository.
+            let last_activity =
+                later_of(local.last_activity(), activity::last_commit_at(&repo.dir));
+            if is_recently_active(last_activity, now, options.min_idle_days) {
+                continue;
+            }
+
+            entries.push(self.stale_entry(repo, &local, last_activity, now, options));
+        }
+
+        entries.sort_by(|a, b| {
+            b.clone_only
+                .cmp(&a.clone_only)
+                .then(stale_rank(b).cmp(&stale_rank(a)))
+        });
+        if let Some(limit) = options.limit {
+            entries.truncate(limit);
+        }
+
+        StaleReport {
+            entries,
+            missing,
+            scanned,
+        }
+    }
+
+    fn stale_entry(
+        &self,
+        repo: Repository,
+        local: &LocalActivity,
+        last_activity: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        options: &StaleOptions,
+    ) -> StaleEntry {
+        let size_bytes = options.with_size.then(|| activity::dir_size(&repo.dir));
+        let guards = collect_guards(&repo.dir, last_activity.is_some());
+
+        StaleEntry {
+            idle_days: idle_days(last_activity, now),
+            last_activity,
+            ops: local.ops,
+            clone_only: local.is_clone_only(),
+            size_bytes,
+            guards,
+            repo,
+        }
+    }
+
     pub fn resolve_repository(&self, cwd: impl AsRef<Path>) -> Option<Repository> {
         let cwd = cwd.as_ref();
         let resolved_dir = resolve_git_dir(cwd).unwrap_or_else(|| cwd.to_path_buf());
@@ -298,7 +487,11 @@ impl Pji {
         resolve_git_dir(cwd.as_ref())
     }
 
-    pub fn mark_repository_opened(&mut self, dir: impl AsRef<Path>) -> bool {
+    /// Record that the repository at `dir` was opened.
+    ///
+    /// Returns `false` when `dir` is not a registered repository. Callers still
+    /// have to [`Pji::save`] to persist the change.
+    pub fn record_open(&mut self, dir: impl AsRef<Path>) -> bool {
         let Some(repo) = self
             .metadata
             .repos
@@ -308,7 +501,7 @@ impl Pji {
             return false;
         };
 
-        repo.update_open_time();
+        repo.record_open();
         true
     }
 
@@ -445,6 +638,99 @@ fn scan_root(root: &Path) -> Result<ScanReport, PjiError> {
     })
 }
 
+/// Rank a repository by how often *and* how recently it was opened.
+///
+/// Recency is applied as a bucketed multiplier rather than a continuous decay:
+/// it needs no extra stored state beyond the two fields that already exist, and
+/// at the scale of a personal repository list the buckets are indistinguishable
+/// from a smooth curve.
+fn frecency(repo: &Repository, now: DateTime<Utc>) -> f64 {
+    const HOUR: i64 = 1;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
+
+    let hours = (now - repo.last_opened_at).num_hours();
+    let recency = match hours {
+        ..HOUR => 4.0,
+        HOUR..DAY => 2.0,
+        DAY..WEEK => 0.5,
+        _ => 0.25,
+    };
+
+    // Repositories registered before pji counted opens have a count of zero;
+    // treating them as opened once keeps recency meaningful for them.
+    repo.open_count.max(1) as f64 * recency
+}
+
+/// Whether the repository is known to have been touched within the idle window.
+///
+/// Missing signals count as *not* recently active: a repository we cannot read
+/// belongs in the report, where its guards will say why it could not be judged.
+fn is_recently_active(
+    last_activity: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    min_idle_days: i64,
+) -> bool {
+    idle_days(last_activity, now).is_some_and(|idle| idle < min_idle_days)
+}
+
+fn idle_days(last_activity: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<i64> {
+    last_activity.map(|at| (now - at).num_days().max(0))
+}
+
+fn later_of(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Sort key: longest idle first, with unreadable repositories at the very top
+/// since they need attention the most.
+fn stale_rank(entry: &StaleEntry) -> i64 {
+    entry.idle_days.unwrap_or(i64::MAX)
+}
+
+/// Run the safety checks that must pass before a repository can be deleted.
+///
+/// A check that cannot be completed yields [`StaleGuard::Unknown`] rather than
+/// silently passing, so a failing `git` never makes a repository look safe.
+fn collect_guards(repo_dir: &Path, has_activity_signal: bool) -> Vec<StaleGuard> {
+    let mut guards = Vec::new();
+
+    if !has_activity_signal {
+        guards.push(StaleGuard::Unknown("activity".to_string()));
+    }
+
+    match activity::is_dirty(repo_dir) {
+        Some(true) => guards.push(StaleGuard::Dirty),
+        Some(false) => {}
+        None => guards.push(StaleGuard::Unknown("dirty".to_string())),
+    }
+
+    match activity::has_remote(repo_dir) {
+        // Without a remote every commit is unpushed, so the two checks would
+        // report the same fact twice.
+        Some(false) => guards.push(StaleGuard::NoRemote),
+        Some(true) => match activity::unpushed_commit_count(repo_dir) {
+            Some(0) => {}
+            Some(count) => guards.push(StaleGuard::Unpushed(count)),
+            None => guards.push(StaleGuard::Unknown("unpushed".to_string())),
+        },
+        None => guards.push(StaleGuard::Unknown("remote".to_string())),
+    }
+
+    match list_worktrees(&repo_dir.to_path_buf()) {
+        Ok(Some(worktrees)) if worktrees.has_linked() => {
+            guards.push(StaleGuard::LinkedWorktrees(worktrees.linked.len()))
+        }
+        Ok(_) => {}
+        Err(_) => guards.push(StaleGuard::Unknown("worktree".to_string())),
+    }
+
+    guards
+}
+
 fn command_error_output(output: &std::process::Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     if stderr.is_empty() {
@@ -528,6 +814,7 @@ impl From<PjiRepo> for Repository {
             root: repo.root,
             created_at: repo.create_time,
             last_opened_at: repo.last_open_time,
+            open_count: repo.open_count,
         }
     }
 }
@@ -540,6 +827,7 @@ impl From<Repository> for PjiRepo {
             root: repo.root,
             create_time: repo.created_at,
             last_open_time: repo.last_opened_at,
+            open_count: repo.open_count,
         }
     }
 }
@@ -580,5 +868,114 @@ mod tests {
         assert!(!is_worktree_dir(Path::new(
             "/tmp/pji/github.com/zhanba/worktree-tools"
         )));
+    }
+
+    fn at(days_ago: i64, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        Some(now - chrono::Duration::days(days_ago))
+    }
+
+    fn repository(open_count: u64, last_opened_at: DateTime<Utc>) -> Repository {
+        Repository {
+            git: GitUrl::parse("git@github.com:zhanba/pji.git").unwrap(),
+            dir: PathBuf::from("/tmp/pji/github.com/zhanba/pji"),
+            root: PathBuf::from("/tmp/pji"),
+            created_at: last_opened_at,
+            last_opened_at,
+            open_count,
+        }
+    }
+
+    #[test]
+    fn frecency_prefers_the_more_used_repository_at_equal_recency() {
+        let now = Utc::now();
+        let last_opened_at = now - chrono::Duration::hours(3);
+
+        assert!(
+            frecency(&repository(10, last_opened_at), now)
+                > frecency(&repository(2, last_opened_at), now)
+        );
+    }
+
+    #[test]
+    fn a_fresh_open_outranks_a_moderately_used_older_one() {
+        let now = Utc::now();
+        let fresh = repository(1, now - chrono::Duration::minutes(10));
+        let older = repository(4, now - chrono::Duration::days(30));
+
+        assert!(frecency(&fresh, now) > frecency(&older, now));
+    }
+
+    #[test]
+    fn a_heavily_used_repository_survives_a_month_of_neglect() {
+        // Recency scales the count instead of replacing it, so the project you
+        // live in stays near the top of the finder even after a quiet month.
+        let now = Utc::now();
+        let favourite = repository(50, now - chrono::Duration::days(30));
+        let fresh = repository(1, now - chrono::Duration::minutes(10));
+
+        assert!(frecency(&favourite, now) > frecency(&fresh, now));
+    }
+
+    #[test]
+    fn repositories_without_a_recorded_open_are_still_ranked_by_recency() {
+        // Metadata written before open counting existed has count 0; those
+        // repositories must not all collapse to the same score.
+        let now = Utc::now();
+        let recent = repository(0, now - chrono::Duration::hours(2));
+        let old = repository(0, now - chrono::Duration::days(30));
+
+        assert!(frecency(&recent, now) > frecency(&old, now));
+    }
+
+    #[test]
+    fn idle_days_counts_whole_days_since_the_last_signal() {
+        let now = Utc::now();
+
+        assert_eq!(idle_days(at(90, now), now), Some(90));
+        assert_eq!(idle_days(None, now), None);
+    }
+
+    #[test]
+    fn a_clock_skewed_future_timestamp_reads_as_zero_idle_days() {
+        let now = Utc::now();
+
+        assert_eq!(idle_days(at(-5, now), now), Some(0));
+    }
+
+    #[test]
+    fn later_of_prefers_the_newer_signal_and_tolerates_missing_ones() {
+        let now = Utc::now();
+        let older = at(100, now);
+        let newer = at(10, now);
+
+        assert_eq!(later_of(older, newer), newer);
+        assert_eq!(later_of(newer, older), newer);
+        assert_eq!(later_of(None, older), older);
+        assert_eq!(later_of(None, None), None);
+    }
+
+    #[test]
+    fn a_repository_without_any_signal_is_never_considered_active() {
+        // Unreadable repositories must reach the report rather than be
+        // silently treated as recently used.
+        assert!(!is_recently_active(None, Utc::now(), 180));
+    }
+
+    #[test]
+    fn activity_inside_the_idle_window_excludes_a_repository() {
+        let now = Utc::now();
+
+        assert!(is_recently_active(at(179, now), now, 180));
+        assert!(!is_recently_active(at(180, now), now, 180));
+    }
+
+    #[test]
+    fn guards_render_the_detail_that_makes_them_actionable() {
+        assert_eq!(StaleGuard::Dirty.label(), "dirty");
+        assert_eq!(StaleGuard::Unpushed(3).label(), "3 unpushed");
+        assert_eq!(StaleGuard::NoRemote.label(), "no-remote");
+        assert_eq!(StaleGuard::LinkedWorktrees(1).label(), "1 worktree");
+        assert_eq!(StaleGuard::LinkedWorktrees(2).label(), "2 worktrees");
+        assert_eq!(StaleGuard::Unknown("dirty".to_string()).label(), "dirty?");
     }
 }

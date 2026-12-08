@@ -3,10 +3,11 @@ use arboard::Clipboard;
 use comfy_table::Table;
 use dialoguer::{
     console::{style, Key, Term},
-    Confirm, FuzzySelect, Select,
+    Confirm, FuzzySelect, MultiSelect, Select,
 };
 use pji::{
-    AddWorktreeRequest, Pji, PjiError, RemoveWorktreeRequest, Repository, Worktree, WorktreeList,
+    AddWorktreeRequest, Pji, PjiError, RemoveWorktreeRequest, Repository, StaleEntry, StaleOptions,
+    StaleReport, Worktree, WorktreeList,
 };
 use std::env;
 use std::fs::{create_dir_all, remove_dir_all, remove_file};
@@ -284,16 +285,16 @@ impl PjiApp {
     fn print_compact_repo_list(&self, repos: &[Repository], width: usize) -> Result<()> {
         let width = width.max(48);
         let repo_width = (width / 3).clamp(18, 34);
-        let path_width = width.saturating_sub(repo_width + 5).max(12);
+        let path_width = width.saturating_sub(repo_width + 11).max(12);
 
         println!(
-            "{:<repo_width$} {:>3} {}",
+            "{:<repo_width$} {:>3} {:>5} path",
             "repo",
             "wt",
-            "path",
+            "opens",
             repo_width = repo_width
         );
-        println!("{}", "-".repeat(width.min(repo_width + path_width + 5)));
+        println!("{}", "-".repeat(width.min(repo_width + path_width + 11)));
 
         for repo in repos {
             let repo_name = format!("{}/{}", repo.git.owner, repo.git.name);
@@ -307,9 +308,10 @@ impl PjiApp {
                 "missing".to_string()
             };
             println!(
-                "{:<repo_width$} {:>3} {}",
+                "{:<repo_width$} {:>3} {:>5} {}",
                 Self::truncate_middle(&repo_name, repo_width),
                 Self::truncate_middle(&worktree_count, 3),
+                repo.open_count,
                 Self::truncate_middle(&Self::repo_display_path(repo), path_width),
                 repo_width = repo_width
             );
@@ -347,7 +349,7 @@ impl PjiApp {
         }
 
         let keep = max_chars - 3;
-        let front = (keep + 1) / 2;
+        let front = keep.div_ceil(2);
         let back = keep / 2;
         let prefix: String = value.chars().take(front).collect();
         let suffix: String = value
@@ -365,10 +367,7 @@ impl PjiApp {
         let Some(repo) = self.find_repo("🔍 Search and select repository", query)? else {
             return Ok(());
         };
-        self.pji.mark_repository_opened(&repo.dir);
-        self.pji
-            .save()
-            .context("failed to save pji metadata before opening repository")?;
+        self.record_open(&repo.dir)?;
 
         if !self.options.interactive {
             println!("{}", repo.dir.display());
@@ -423,6 +422,345 @@ impl PjiApp {
             Self::success_message("Scan complete. No new repositories found.");
         }
         Ok(())
+    }
+
+    pub fn stale(
+        &mut self,
+        days: Option<i64>,
+        limit: Option<usize>,
+        size: bool,
+        json: bool,
+        prune: bool,
+        yes: bool,
+    ) -> Result<()> {
+        let defaults = StaleOptions::default();
+        let options = StaleOptions {
+            min_idle_days: days.unwrap_or(defaults.min_idle_days),
+            limit,
+            // Deleting is the one moment where the freed space is worth the
+            // extra filesystem walk, so measure it without being asked.
+            with_size: size || prune,
+        };
+
+        let report = self.pji.stale(&options);
+
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .context("failed to serialize stale report")?
+            );
+            return Ok(());
+        }
+
+        Self::print_stale_report(&report, &options);
+
+        if prune {
+            self.prune_stale(&report, yes)?;
+        }
+        Ok(())
+    }
+
+    /// Delete stale repositories after an explicit selection.
+    ///
+    /// Only unguarded entries are pre-selected; anything a guard objected to has
+    /// to be ticked by hand, so a single careless `--yes` can never discard
+    /// uncommitted or unpushed work.
+    fn prune_stale(&mut self, report: &StaleReport, yes: bool) -> Result<()> {
+        if report.entries.is_empty() {
+            self.unregister_missing(report, yes)?;
+            return Ok(());
+        }
+
+        let selected = self.select_stale_to_prune(&report.entries, yes)?;
+        if selected.is_empty() {
+            println!("✖️ Nothing selected, no repository was deleted.");
+            self.unregister_missing(report, yes)?;
+            return Ok(());
+        }
+
+        let guarded = selected
+            .iter()
+            .filter(|entry| !entry.is_safe_to_remove())
+            .count();
+        let reclaimable: u64 = selected.iter().filter_map(|entry| entry.size_bytes).sum();
+        let mut message = format!(
+            "Delete {} from disk and pji? This cannot be undone.\nFreeing about {}.",
+            Self::repo_count(selected.len()),
+            Self::humanize_size(reclaimable)
+        );
+        if guarded > 0 {
+            let warning = if guarded == 1 {
+                "1 of them carries a warning about work you may lose.".to_string()
+            } else {
+                format!("{guarded} of them carry warnings about work you may lose.")
+            };
+            message.push_str(&format!("\n{}", style(warning).yellow()));
+        }
+
+        if !self.confirm_or_require_yes(&message, yes)? {
+            println!("✖️ Prune cancelled.");
+            return Ok(());
+        }
+
+        let mut freed = 0u64;
+        let mut removed = 0usize;
+        let mut failures = Vec::new();
+        for entry in &selected {
+            let repo = &entry.repo;
+            match remove_dir_all(&repo.dir) {
+                Ok(()) => {}
+                Err(err) => {
+                    failures.push(format!("{}: {err}", repo.dir.display()));
+                    continue;
+                }
+            }
+            if let Err(err) = self
+                .pji
+                .unregister_repository(&repo.git.original, &repo.root)
+            {
+                failures.push(format!("{}: {err}", repo.dir.display()));
+                continue;
+            }
+            removed += 1;
+            freed += entry.size_bytes.unwrap_or(0);
+            println!("🗑️ {}", repo.dir.display());
+        }
+
+        // Persist whatever succeeded before reporting failures, so a partial
+        // run never leaves metadata pointing at deleted directories.
+        self.pji
+            .save()
+            .context("failed to save pji metadata after pruning repositories")?;
+
+        if removed > 0 {
+            Self::success_message(&format!(
+                "Removed {}, freed {}.",
+                Self::repo_count(removed),
+                Self::humanize_size(freed)
+            ));
+        }
+        if !failures.is_empty() {
+            Self::warn_message("Some repositories could not be removed:");
+            for failure in &failures {
+                println!("  - {failure}");
+            }
+        }
+
+        self.unregister_missing(report, yes)?;
+        Ok(())
+    }
+
+    fn select_stale_to_prune(&self, entries: &[StaleEntry], yes: bool) -> Result<Vec<StaleEntry>> {
+        if !self.options.interactive {
+            if !yes {
+                return Err(anyhow!(
+                    "`--prune` needs an interactive terminal to select repositories. \
+                     Pass `--yes` to delete every repository that has no warning."
+                ));
+            }
+            return Ok(Self::unguarded(entries));
+        }
+
+        let items = entries
+            .iter()
+            .map(|entry| {
+                let notes = Self::stale_notes(entry);
+                let size = entry
+                    .size_bytes
+                    .map(Self::humanize_size)
+                    .unwrap_or_else(|| "?".to_string());
+                let mut label = format!(
+                    "{}/{}  {}  {}",
+                    entry.repo.git.owner,
+                    entry.repo.git.name,
+                    Self::humanize_idle(entry.idle_days),
+                    size
+                );
+                if !notes.is_empty() {
+                    label.push_str(&format!("  {notes}"));
+                }
+                label
+            })
+            .collect::<Vec<_>>();
+        let defaults = entries
+            .iter()
+            .map(|entry| entry.is_safe_to_remove())
+            .collect::<Vec<_>>();
+
+        let selection = MultiSelect::new()
+            .with_prompt("Space to toggle, enter to confirm, esc to cancel")
+            .items(&items)
+            .defaults(&defaults)
+            .interact_opt()
+            .context("failed to select repositories to prune")?;
+
+        Ok(selection
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|idx| entries.get(idx).cloned())
+            .collect())
+    }
+
+    /// The entries no guard objected to, i.e. the set that may be deleted
+    /// without a human looking at it.
+    fn unguarded(entries: &[StaleEntry]) -> Vec<StaleEntry> {
+        entries
+            .iter()
+            .filter(|entry| entry.is_safe_to_remove())
+            .cloned()
+            .collect()
+    }
+
+    /// Drop metadata for repositories whose directory is already gone. Nothing
+    /// is deleted here, so this only ever needs one confirmation.
+    fn unregister_missing(&mut self, report: &StaleReport, yes: bool) -> Result<()> {
+        if report.missing.is_empty() {
+            return Ok(());
+        }
+
+        let confirmed = self.confirm_or_require_yes(
+            &format!(
+                "Unregister {} missing from disk?",
+                Self::repo_count(report.missing.len())
+            ),
+            yes,
+        )?;
+        if !confirmed {
+            return Ok(());
+        }
+
+        for repo in &report.missing {
+            self.pji
+                .unregister_repository(&repo.git.original, &repo.root)
+                .with_context(|| format!("failed to unregister '{}'", repo.dir.display()))?;
+        }
+        self.pji
+            .save()
+            .context("failed to save pji metadata after unregistering missing repositories")?;
+        Self::success_message(&format!(
+            "Unregistered {}.",
+            Self::repo_count(report.missing.len())
+        ));
+        Ok(())
+    }
+
+    /// "1 repository" rather than "1 repositories".
+    fn repo_count(count: usize) -> String {
+        if count == 1 {
+            "1 repository".to_string()
+        } else {
+            format!("{count} repositories")
+        }
+    }
+
+    fn print_stale_report(report: &StaleReport, options: &StaleOptions) {
+        if report.entries.is_empty() {
+            Self::success_message(&format!(
+                "No repository has been idle for {} days or more.",
+                options.min_idle_days
+            ));
+        } else {
+            let mut table = Table::new();
+            let mut header = vec!["Repo", "Idle", "Ops"];
+            if options.with_size {
+                header.push("Size");
+            }
+            header.push("Notes");
+            table.set_header(header);
+
+            for entry in &report.entries {
+                let mut row = vec![
+                    format!("{}/{}", entry.repo.git.owner, entry.repo.git.name),
+                    Self::humanize_idle(entry.idle_days),
+                    entry.ops.to_string(),
+                ];
+                if options.with_size {
+                    row.push(
+                        entry
+                            .size_bytes
+                            .map(Self::humanize_size)
+                            .unwrap_or_default(),
+                    );
+                }
+                row.push(Self::stale_notes(entry));
+                table.add_row(row);
+            }
+            println!("{table}");
+
+            let safe = report
+                .entries
+                .iter()
+                .filter(|entry| entry.is_safe_to_remove())
+                .count();
+            println!(
+                "\n{} of {} repositories idle for {}+ days, {} safe to remove.",
+                report.entries.len(),
+                report.scanned,
+                options.min_idle_days,
+                style(safe).green()
+            );
+
+            if options.with_size {
+                let reclaimable: u64 = report
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.is_safe_to_remove())
+                    .filter_map(|entry| entry.size_bytes)
+                    .sum();
+                println!("Reclaimable: {}", Self::humanize_size(reclaimable));
+            }
+        }
+
+        if !report.missing.is_empty() {
+            Self::warn_message("Registered in pji but missing from disk:");
+            for repo in &report.missing {
+                println!("  - {}", repo.dir.display());
+            }
+            println!("Run `pji stale --prune` to unregister them.");
+        }
+    }
+
+    /// Why the repository is listed, followed by any reason to keep it.
+    fn stale_notes(entry: &StaleEntry) -> String {
+        let mut notes = Vec::new();
+        if entry.clone_only {
+            notes.push("never used".to_string());
+        }
+        notes.extend(
+            entry
+                .guards
+                .iter()
+                .map(|guard| format!("⚠ {}", guard.label())),
+        );
+        notes.join(", ")
+    }
+
+    fn humanize_idle(days: Option<i64>) -> String {
+        match days {
+            None => "unknown".to_string(),
+            Some(days) if days < 1 => "today".to_string(),
+            Some(days) if days < 60 => format!("{days}d"),
+            Some(days) if days < 365 => format!("{}mo", days / 30),
+            Some(days) => format!("{:.1}y", days as f64 / 365.0),
+        }
+    }
+
+    fn humanize_size(bytes: u64) -> String {
+        const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+
+        let mut size = bytes as f64;
+        let mut unit = 0;
+        while size >= 1024.0 && unit < UNITS.len() - 1 {
+            size /= 1024.0;
+            unit += 1;
+        }
+
+        if unit == 0 {
+            format!("{bytes}B")
+        } else {
+            format!("{size:.1}{}", UNITS[unit])
+        }
     }
 
     pub fn clean() -> Result<()> {
@@ -502,7 +840,7 @@ impl PjiApp {
     }
 
     fn find_repo(&self, prompt: &str, query: &str) -> Result<Option<Repository>> {
-        let repos = self.pji.repositories_by_last_opened();
+        let repos = self.pji.repositories_by_frecency();
         if repos.is_empty() {
             return Ok(None);
         }
@@ -700,9 +1038,22 @@ impl PjiApp {
         };
 
         if let Some(wt) = self.select_worktree(&worktrees, query.as_deref().unwrap_or(""))? {
+            // Switching worktrees is a repository open just like `pji find`.
+            self.record_open(&repo_dir)?;
             self.exec_into_dir(&wt.path)?;
         }
         Ok(())
+    }
+
+    /// Record an open and persist it immediately, since the process may hand
+    /// over to a shell right afterwards and never return.
+    fn record_open(&mut self, repo_dir: &PathBuf) -> Result<()> {
+        if !self.pji.record_open(repo_dir) {
+            return Ok(());
+        }
+        self.pji
+            .save()
+            .context("failed to save pji metadata before opening repository")
     }
 
     pub fn worktree_add(
@@ -1166,5 +1517,90 @@ impl PjiApp {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use pji::{GitUrl, Protocol, StaleGuard};
+
+    #[test]
+    fn idle_time_is_rendered_at_a_useful_resolution() {
+        assert_eq!(PjiApp::humanize_idle(None), "unknown");
+        assert_eq!(PjiApp::humanize_idle(Some(0)), "today");
+        assert_eq!(PjiApp::humanize_idle(Some(12)), "12d");
+        assert_eq!(PjiApp::humanize_idle(Some(180)), "6mo");
+        assert_eq!(PjiApp::humanize_idle(Some(400)), "1.1y");
+    }
+
+    #[test]
+    fn sizes_below_a_kilobyte_keep_byte_precision() {
+        assert_eq!(PjiApp::humanize_size(0), "0B");
+        assert_eq!(PjiApp::humanize_size(999), "999B");
+    }
+
+    #[test]
+    fn sizes_scale_up_to_the_largest_fitting_unit() {
+        assert_eq!(PjiApp::humanize_size(2048), "2.0KB");
+        assert_eq!(PjiApp::humanize_size(5 * 1024 * 1024), "5.0MB");
+        assert_eq!(PjiApp::humanize_size(3 * 1024 * 1024 * 1024), "3.0GB");
+    }
+
+    fn entry(name: &str, guards: Vec<StaleGuard>) -> StaleEntry {
+        let now = Utc::now();
+        StaleEntry {
+            repo: Repository {
+                git: GitUrl {
+                    hostname: "github.com".to_string(),
+                    owner: "owner".to_string(),
+                    name: name.to_string(),
+                    protocol: Protocol::Ssh,
+                    original: format!("git@github.com:owner/{name}.git"),
+                },
+                dir: PathBuf::from(format!("/root/github.com/owner/{name}")),
+                root: PathBuf::from("/root"),
+                created_at: now,
+                last_opened_at: now,
+                open_count: 0,
+            },
+            last_activity: Some(now),
+            idle_days: Some(365),
+            ops: 1,
+            clone_only: true,
+            size_bytes: Some(1024),
+            guards,
+        }
+    }
+
+    #[test]
+    fn only_unguarded_repositories_are_deleted_without_review() {
+        let entries = vec![
+            entry("clean", vec![]),
+            entry("dirty", vec![StaleGuard::Dirty]),
+            entry("unpushed", vec![StaleGuard::Unpushed(2)]),
+            entry("unknown", vec![StaleGuard::Unknown("dirty".to_string())]),
+        ];
+
+        let selected = PjiApp::unguarded(&entries);
+
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].repo.git.name, "clean");
+    }
+
+    #[test]
+    fn a_single_repository_is_not_pluralized() {
+        assert_eq!(PjiApp::repo_count(1), "1 repository");
+        assert_eq!(PjiApp::repo_count(0), "0 repositories");
+        assert_eq!(PjiApp::repo_count(4), "4 repositories");
+    }
+
+    #[test]
+    fn a_failed_probe_keeps_a_repository_out_of_the_automatic_selection() {
+        // "we could not tell" must never be treated as "nothing to lose".
+        let entries = vec![entry("unknown", vec![StaleGuard::Unknown("remote".into())])];
+
+        assert!(PjiApp::unguarded(&entries).is_empty());
     }
 }

@@ -27,6 +27,13 @@ pub(crate) struct PjiRepo {
     pub(crate) root: PathBuf,
     pub(crate) create_time: DateTime<Utc>,
     pub(crate) last_open_time: DateTime<Utc>,
+    /// How often the repository was opened through pji.
+    ///
+    /// `serde(default)` keeps metadata written by older versions loadable, so
+    /// no format version bump or migration is needed; those repositories simply
+    /// start counting from zero.
+    #[serde(default)]
+    pub(crate) open_count: u64,
 }
 
 impl PjiRepo {
@@ -43,10 +50,14 @@ impl PjiRepo {
             root: root.to_path_buf(),
             create_time: Utc::now(),
             last_open_time: Utc::now(),
+            open_count: 0,
         })
     }
 
-    pub(crate) fn update_open_time(&mut self) {
+    /// Record that the repository was opened. This is the single write point
+    /// for both usage signals, so they can never drift apart.
+    pub(crate) fn record_open(&mut self) {
         self.last_open_time = Utc::now();
+        self.open_count = self.open_count.saturating_add(1);
     }
 }

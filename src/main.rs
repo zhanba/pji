@@ -56,6 +56,27 @@ enum Commands {
     Find { query: Option<String> },
     /// Scan all git repositories in the root directory and save their information
     Scan,
+    /// List repositories that show no recent activity
+    Stale {
+        /// Minimum number of days without activity
+        #[arg(short, long, value_name = "N")]
+        days: Option<i64>,
+        /// Show at most this many repositories
+        #[arg(short, long, value_name = "N")]
+        limit: Option<usize>,
+        /// Measure on-disk size (walks every file, slower)
+        #[arg(short, long)]
+        size: bool,
+        /// Print the report as JSON
+        #[arg(long, conflicts_with = "prune")]
+        json: bool,
+        /// Select stale repositories and delete them from disk
+        #[arg(short, long)]
+        prune: bool,
+        /// Skip confirmation prompts while pruning
+        #[arg(short = 'y', long, requires = "prune")]
+        yes: bool,
+    },
     /// Clean pji metadata and configuration
     Clean,
     /// Open a git repository page (e.g., home, PR, issue) in the browser
@@ -174,6 +195,16 @@ fn main() -> anyhow::Result<()> {
             Commands::Scan => {
                 app.scan()?;
             }
+            Commands::Stale {
+                days,
+                limit,
+                size,
+                json,
+                prune,
+                yes,
+            } => {
+                app.stale(days, limit, size, json, prune, yes)?;
+            }
             Commands::Clean => PjiApp::clean()?,
             Commands::Open(args) => {
                 let open_cmd = args.command.unwrap_or(OpenCommands::Home(args.home));
@@ -251,6 +282,18 @@ mod tests {
                 yes: false
             })
         ));
+    }
+
+    #[test]
+    fn pruning_cannot_be_hidden_behind_json_output() {
+        assert!(Cli::try_parse_from(["pji", "stale", "--prune", "--json"]).is_err());
+    }
+
+    #[test]
+    fn yes_alone_cannot_arm_a_deletion() {
+        // `--yes` only ever means "skip the prompt", never "start pruning".
+        assert!(Cli::try_parse_from(["pji", "stale", "--yes"]).is_err());
+        assert!(Cli::try_parse_from(["pji", "stale", "--prune", "--yes"]).is_ok());
     }
 
     #[test]

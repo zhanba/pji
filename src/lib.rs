@@ -1,3 +1,4 @@
+mod activity;
 mod api;
 mod config;
 mod constant;
@@ -8,6 +9,6 @@ mod worktree;
 
 pub use api::{
     AddWorktreeRequest, GitUrl, Pji, Protocol, RemoveWorktreeRequest, Repository, ScanIssue,
-    ScanReport, Worktree, WorktreeList,
+    ScanReport, StaleEntry, StaleGuard, StaleOptions, StaleReport, Worktree, WorktreeList,
 };
 pub use error::PjiError;
