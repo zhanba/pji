@@ -1,14 +1,17 @@
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
+use clap::ValueEnum;
 use comfy_table::Table;
 use dialoguer::{
     console::{style, Key, Term},
     Confirm, FuzzySelect, MultiSelect, Select,
 };
 use pji::{
-    AddWorktreeRequest, Pji, PjiError, RemoveWorktreeRequest, Repository, StaleEntry, StaleOptions,
-    StaleReport, Worktree, WorktreeList,
+    AddWorktreeRequest, CloneOptions, Pji, PjiError, Protocol, RemoveWorktreeRequest, RepoStatus,
+    Repository, StaleEntry, StaleOptions, StaleReport, StatusOptions, StatusReport, Worktree,
+    WorktreeList,
 };
+use serde::Serialize;
 use std::env;
 use std::fs::{self, create_dir_all, remove_dir_all, remove_file};
 use std::io::{self, Write};
@@ -16,6 +19,61 @@ use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use crate::shell::PJI_CD_FILE_ENV;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ListSort {
+    /// Most recently opened first (default)
+    #[default]
+    Recent,
+    /// Frequency + recency score
+    Frecency,
+    /// Alphabetical by owner/repo
+    Name,
+    /// Most opened first
+    Opens,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConfigProtocol {
+    Ssh,
+    Https,
+}
+
+impl From<ConfigProtocol> for Protocol {
+    fn from(protocol: ConfigProtocol) -> Self {
+        match protocol {
+            ConfigProtocol::Ssh => Self::Ssh,
+            ConfigProtocol::Https => Self::Https,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ConfigSummary {
+    roots: Vec<PathBuf>,
+    default_host: String,
+    default_protocol: Protocol,
+    config_file: Option<PathBuf>,
+    metadata_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListEntryJson {
+    #[serde(flatten)]
+    repo: Repository,
+    exists: bool,
+    worktrees: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct WorktreeListJson {
+    repo_dir: PathBuf,
+    count: usize,
+    main: Worktree,
+    linked: Vec<Worktree>,
+}
 
 /// Runtime behavior selected by CLI flags and terminal detection.
 pub struct AppOptions {
@@ -52,6 +110,89 @@ impl PjiApp {
             self.add_root()?;
         }
         Ok(())
+    }
+
+    pub fn config_show(&self, json: bool) -> Result<()> {
+        let summary = ConfigSummary {
+            roots: self.pji.roots().to_vec(),
+            default_host: self.pji.default_host().to_string(),
+            default_protocol: self.pji.default_protocol(),
+            config_file: Pji::config_file_path().ok(),
+            metadata_file: Pji::metadata_file_path().ok(),
+        };
+
+        let mut out = io::stdout().lock();
+        if json {
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&summary)
+                    .context("failed to serialize pji config")?
+            )?;
+            return Ok(());
+        }
+
+        writeln!(out, "Roots:")?;
+        if summary.roots.is_empty() {
+            writeln!(out, "  (none)")?;
+        } else {
+            for root in &summary.roots {
+                writeln!(out, "  - {}", root.display())?;
+            }
+        }
+        let protocol = match summary.default_protocol {
+            Protocol::Ssh => "ssh",
+            Protocol::Https => "https",
+        };
+        writeln!(out, "Default host: {}", summary.default_host)?;
+        writeln!(out, "Default protocol: {protocol}")?;
+        if let Some(path) = &summary.config_file {
+            writeln!(out, "Config file: {}", path.display())?;
+        }
+        if let Some(path) = &summary.metadata_file {
+            writeln!(out, "Metadata file: {}", path.display())?;
+        }
+        Ok(())
+    }
+
+    pub fn config_remove_root(&mut self, root: PathBuf) -> Result<()> {
+        if !self.pji.remove_root(&root) {
+            Self::warn_message(&format!(
+                "Root '{}' is not configured in pji.",
+                root.display()
+            ));
+            return Ok(());
+        }
+        self.pji
+            .save()
+            .context("failed to save pji config after removing root")?;
+        Self::success_message(&format!("Root '{}' removed from config.", root.display()));
+        Ok(())
+    }
+
+    pub fn config_set(
+        &mut self,
+        default_host: Option<String>,
+        default_protocol: Option<ConfigProtocol>,
+    ) -> Result<()> {
+        if default_host.is_none() && default_protocol.is_none() {
+            return Err(anyhow!(
+                "specify at least one setting (`--default-host` or `--default-protocol`)"
+            ));
+        }
+
+        if let Some(host) = default_host {
+            self.pji.set_default_host(Some(host));
+        }
+        if let Some(protocol) = default_protocol {
+            self.pji.set_default_protocol(Some(protocol.into()));
+        }
+
+        self.pji
+            .save()
+            .context("failed to save pji config after updating defaults")?;
+        Self::success_message("Configuration updated.");
+        self.config_show(false)
     }
 
     fn add_root(&mut self) -> Result<Option<PathBuf>> {
@@ -139,19 +280,26 @@ impl PjiApp {
         }
     }
 
-    pub fn add(&mut self, repo_uri_str: &str) -> Result<()> {
+    pub fn add(&mut self, repo_input: &str, depth: Option<u32>, cd: bool) -> Result<()> {
         let Some(root) = self.get_working_root()? else {
             return Ok(());
         };
-        if self.pji.is_repository_registered(repo_uri_str, &root)? {
+        let repo_uri_str = self.pji.expand_git_url(repo_input);
+        if self.pji.is_repository_registered(&repo_uri_str, &root)? {
             Self::warn_message(&format!(
                 "Repository '{}' already exists in pji.",
                 repo_uri_str
             ));
+            if cd {
+                let git = Pji::parse_git_url(&repo_uri_str)?;
+                let repo_dir = Pji::repository_path(&root, &git);
+                self.record_open(&repo_dir)?;
+                self.exec_into_dir(&repo_dir)?;
+            }
             return Ok(());
         }
 
-        let git = Pji::parse_git_url(repo_uri_str)?;
+        let git = Pji::parse_git_url(&repo_uri_str)?;
         let repo_dir = Pji::repository_path(&root, &git);
         println!(
             "Cloning '{}' into '{}'...",
@@ -160,7 +308,14 @@ impl PjiApp {
         );
         let repo = self
             .pji
-            .clone_repository(repo_uri_str, &root)
+            .clone_repository_with_options(
+                &repo_uri_str,
+                &root,
+                &CloneOptions {
+                    depth,
+                    inherit_stdio: self.options.interactive,
+                },
+            )
             .with_context(|| {
                 format!(
                     "failed to clone '{}' into '{}'",
@@ -177,6 +332,10 @@ impl PjiApp {
             &repo.git.original,
             &repo.dir.display()
         ));
+        if cd {
+            self.record_open(&repo.dir)?;
+            return self.exec_into_dir(&repo.dir);
+        }
         if self.options.interactive {
             Self::copy_to_clipboard(
                 &format!("cd {}", repo.dir.display()),
@@ -278,8 +437,69 @@ impl PjiApp {
         Ok(selection.and_then(|idx| repos.get(idx).cloned()))
     }
 
-    pub fn list(&mut self, long_format: bool) -> Result<()> {
-        let repos = self.pji.repositories_by_last_opened();
+    pub fn list(&mut self, long_format: bool, json: bool, sort: ListSort) -> Result<()> {
+        let mut repos = match sort {
+            ListSort::Recent => self.pji.repositories_by_last_opened(),
+            ListSort::Frecency => self.pji.repositories_by_frecency(),
+            ListSort::Name => {
+                let mut repos = self.pji.repositories();
+                repos.sort_by(|a, b| {
+                    a.git
+                        .owner
+                        .to_lowercase()
+                        .cmp(&b.git.owner.to_lowercase())
+                        .then_with(|| a.git.name.to_lowercase().cmp(&b.git.name.to_lowercase()))
+                        .then_with(|| a.dir.cmp(&b.dir))
+                });
+                repos
+            }
+            ListSort::Opens => {
+                let mut repos = self.pji.repositories();
+                repos.sort_by(|a, b| {
+                    b.open_count
+                        .cmp(&a.open_count)
+                        .then_with(|| b.last_opened_at.cmp(&a.last_opened_at))
+                });
+                repos
+            }
+        };
+
+        if let Some(root) = &self.options.root {
+            repos.retain(|repo| &repo.root == root);
+        }
+
+        if json {
+            let entries: Vec<ListEntryJson> = repos
+                .into_iter()
+                .map(|repo| {
+                    let exists = repo.dir.exists();
+                    let worktrees = if !exists {
+                        0
+                    } else if !Self::may_have_linked_worktrees(&repo.dir) {
+                        1
+                    } else {
+                        self.pji
+                            .list_worktrees(&repo.dir)
+                            .map(|wts| wts.count())
+                            .unwrap_or(1)
+                    };
+                    ListEntryJson {
+                        repo,
+                        exists,
+                        worktrees,
+                    }
+                })
+                .collect();
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&entries)
+                    .context("failed to serialize repository list")?
+            )?;
+            return Ok(());
+        }
+
         if long_format {
             self.print_compact_repo_list(&repos, Self::terminal_width())?;
         } else {
@@ -289,6 +509,139 @@ impl PjiApp {
             }
         }
         Ok(())
+    }
+
+    pub fn status(&self, all: bool, json: bool) -> Result<()> {
+        let report = self.pji.status(&StatusOptions {
+            root: self.options.root.clone(),
+            include_clean: all,
+        });
+
+        if json {
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "{}",
+                serde_json::to_string_pretty(&report)
+                    .context("failed to serialize status report")?
+            )?;
+            return Ok(());
+        }
+
+        Self::print_status_report(&report, all)
+    }
+
+    fn print_status_report(report: &StatusReport, show_all: bool) -> Result<()> {
+        let mut out = io::stdout().lock();
+        if report.entries.is_empty() {
+            writeln!(
+                out,
+                "🚀 {}",
+                style(format!(
+                    "All {} checked clean.",
+                    Self::repo_count(report.scanned)
+                ))
+                .green()
+            )?;
+            return Ok(());
+        }
+
+        let mut table = Table::new();
+        table.set_header(vec!["Repo", "Branch", "Sync", "Changes", "Extra"]);
+
+        for entry in &report.entries {
+            let repo_name = format!("{}/{}", entry.repo.git.owner, entry.repo.git.name);
+            let branch = if entry.missing {
+                "missing".to_string()
+            } else if entry.unreadable {
+                "unreadable".to_string()
+            } else {
+                entry
+                    .branch
+                    .clone()
+                    .unwrap_or_else(|| "detached".to_string())
+            };
+            let sync = Self::format_sync(entry);
+            let changes = Self::format_changes(entry);
+            let extra = Self::format_extra(entry);
+
+            table.add_row(vec![repo_name, branch, sync, changes, extra]);
+        }
+        writeln!(out, "{table}")?;
+
+        if show_all {
+            writeln!(
+                out,
+                "\n{} scanned, {} need attention.",
+                Self::repo_count(report.scanned),
+                report.attention_count
+            )?;
+        } else {
+            writeln!(
+                out,
+                "\n{} of {} need attention (pass `--all` to include clean repositories).",
+                report.attention_count,
+                Self::repo_count(report.scanned)
+            )?;
+        }
+        Ok(())
+    }
+
+    fn format_sync(entry: &RepoStatus) -> String {
+        if entry.missing || entry.unreadable {
+            return "-".to_string();
+        }
+        let mut parts = Vec::new();
+        if entry.ahead > 0 {
+            parts.push(format!("↑{}", entry.ahead));
+        }
+        if entry.behind > 0 {
+            parts.push(format!("↓{}", entry.behind));
+        }
+        if parts.is_empty() {
+            if entry.has_upstream {
+                "✓".to_string()
+            } else {
+                "-".to_string()
+            }
+        } else {
+            parts.join(" ")
+        }
+    }
+
+    fn format_changes(entry: &RepoStatus) -> String {
+        if entry.missing {
+            return "missing".to_string();
+        }
+        if entry.unreadable {
+            return "error".to_string();
+        }
+        let mut parts = Vec::new();
+        if entry.staged > 0 {
+            parts.push(format!("+{}", entry.staged));
+        }
+        if entry.unstaged > 0 {
+            parts.push(format!("~{}", entry.unstaged));
+        }
+        if entry.untracked > 0 {
+            parts.push(format!("?{}", entry.untracked));
+        }
+        if parts.is_empty() {
+            "clean".to_string()
+        } else {
+            parts.join(" ")
+        }
+    }
+
+    fn format_extra(entry: &RepoStatus) -> String {
+        let mut parts = Vec::new();
+        if entry.stashes > 0 {
+            parts.push(format!("{} stash", entry.stashes));
+        }
+        if entry.linked_worktrees > 0 {
+            parts.push(format!("{} wt", entry.linked_worktrees));
+        }
+        parts.join(", ")
     }
 
     fn print_compact_repo_list(&self, repos: &[Repository], width: usize) -> Result<()> {
@@ -1011,10 +1364,13 @@ impl PjiApp {
         }
     }
 
-    pub fn worktree_list(&mut self, query: Option<String>) -> Result<()> {
+    pub fn worktree_list(&mut self, query: Option<String>, json: bool) -> Result<()> {
         let repo_dir = match self.get_worktree_repo_dir(query)? {
             Some(dir) => dir,
             None => {
+                if json {
+                    return Err(anyhow!("no repository found"));
+                }
                 Self::warn_message("No repository found.");
                 return Ok(());
             }
@@ -1022,6 +1378,23 @@ impl PjiApp {
 
         match self.pji.list_worktrees(&repo_dir) {
             Ok(worktrees) => {
+                if json {
+                    let payload = WorktreeListJson {
+                        repo_dir,
+                        count: worktrees.count(),
+                        main: worktrees.main,
+                        linked: worktrees.linked,
+                    };
+                    let mut out = io::stdout().lock();
+                    writeln!(
+                        out,
+                        "{}",
+                        serde_json::to_string_pretty(&payload)
+                            .context("failed to serialize worktree list")?
+                    )?;
+                    return Ok(());
+                }
+
                 let mut table = Table::new();
                 table.set_header(vec!["Path", "Branch", "Status"]);
 
@@ -1045,10 +1418,14 @@ impl PjiApp {
                     ]);
                 }
 
-                println!("{table}");
-                println!("\nTotal: {} worktree(s)", worktrees.count());
+                let mut out = io::stdout().lock();
+                writeln!(out, "{table}")?;
+                writeln!(out, "\nTotal: {} worktree(s)", worktrees.count())?;
             }
             Err(PjiError::InvalidWorktree(_)) => {
+                if json {
+                    return Err(anyhow!("no worktrees found for '{}'", repo_dir.display()));
+                }
                 println!("No worktrees found for this repository.");
             }
             Err(err) => return Err(err).context("failed to list worktrees"),
@@ -1103,6 +1480,7 @@ impl PjiApp {
         path: Option<PathBuf>,
         base_branch: Option<String>,
         create_new: bool,
+        no_include: bool,
     ) -> Result<()> {
         let repo_dir = match self.get_worktree_repo_dir(None)? {
             Some(dir) => dir,
@@ -1114,7 +1492,21 @@ impl PjiApp {
 
         let branch_from_args = branch.is_some();
         let (final_branch, create_new, base_branch) = match branch {
-            Some(branch) => (branch, create_new || base_branch.is_some(), base_branch),
+            Some(branch) => {
+                if !create_new && base_branch.is_none() {
+                    // If the user passed a remote branch like `origin/feat`, create a
+                    // local tracking branch `feat` based on `origin/feat`.
+                    let remote_branches = self.pji.remote_branches(&repo_dir);
+                    if remote_branches.contains(&branch) {
+                        let local = Self::local_branch_from_remote(&branch);
+                        (local, true, Some(branch))
+                    } else {
+                        (branch, false, None)
+                    }
+                } else {
+                    (branch, create_new || base_branch.is_some(), base_branch)
+                }
+            }
             None if self.options.interactive => match self.select_branch_for_worktree(&repo_dir)? {
                 Some(result) => result,
                 None => return Ok(()),
@@ -1141,15 +1533,53 @@ impl PjiApp {
         };
 
         let created_path = self.pji.add_worktree(AddWorktreeRequest {
-            repo_dir,
+            repo_dir: repo_dir.clone(),
             branch: final_branch,
             path: Some(worktree_path),
             create_branch: create_new,
             base_branch,
         })?;
 
-        Self::success_message(&format!("Worktree created at '{}'", created_path.display()));
+        let copied_includes = if no_include {
+            Vec::new()
+        } else {
+            self.pji
+                .copy_worktree_includes(&repo_dir, &created_path)
+                .context("failed to copy files from .worktreeinclude")?
+        };
+
+        if self.options.interactive {
+            Self::success_message(&format!("Worktree created at '{}'", created_path.display()));
+            if !copied_includes.is_empty() {
+                println!(
+                    "📋 Copied {} file(s) from .worktreeinclude: {}",
+                    copied_includes.len(),
+                    copied_includes
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        } else if !copied_includes.is_empty() {
+            eprintln!(
+                "Copied {} file(s) from .worktreeinclude: {}",
+                copied_includes.len(),
+                copied_includes
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         self.exec_into_dir(&created_path)
+    }
+
+    fn local_branch_from_remote(remote_branch: &str) -> String {
+        remote_branch
+            .split_once('/')
+            .map(|(_, local)| local.to_string())
+            .unwrap_or_else(|| remote_branch.to_string())
     }
 
     fn select_branch_for_worktree(
@@ -1201,7 +1631,11 @@ impl PjiApp {
                     .interact_opt()
                     .context("failed to select remote branch")?;
 
-                selection.map(|idx| (remote_branches[idx].clone(), true, None))
+                selection.map(|idx| {
+                    let remote = remote_branches[idx].clone();
+                    let local = Self::local_branch_from_remote(&remote);
+                    (local, true, Some(remote))
+                })
             }
             Some(2) => {
                 let Some(new_branch_name) = Self::input_text("Enter new branch name", None)? else {
@@ -1256,6 +1690,7 @@ impl PjiApp {
         worktree: Option<String>,
         force: bool,
         yes: bool,
+        delete_branch: bool,
     ) -> Result<()> {
         let repo_dir = match self.get_worktree_repo_dir(None)? {
             Some(dir) => dir,
@@ -1278,7 +1713,7 @@ impl PjiApp {
             Err(err) => return Err(err).context("failed to list worktrees"),
         };
 
-        let worktree_path = match worktree {
+        let selected_wt = match worktree {
             Some(wt_str) => {
                 let matches = worktrees
                     .linked
@@ -1286,7 +1721,7 @@ impl PjiApp {
                     .filter(|wt| Self::worktree_matches(wt, &wt_str))
                     .collect::<Vec<_>>();
                 match Self::select_single_worktree(matches, &wt_str)? {
-                    Some(wt) => wt.path.clone(),
+                    Some(wt) => wt.clone(),
                     None => {
                         Self::warn_message(&format!("Worktree '{}' not found.", wt_str));
                         return Ok(());
@@ -1322,27 +1757,49 @@ impl PjiApp {
                 let Some(selection) = selection else {
                     return Ok(());
                 };
-                worktrees.linked[selection].path.clone()
+                worktrees.linked[selection].clone()
             }
         };
 
-        if !self.confirm_or_require_yes(
-            &format!("Remove worktree at '{}'?", worktree_path.display()),
-            yes,
-        )? {
+        let confirm_msg = match (delete_branch, selected_wt.branch.as_deref()) {
+            (true, Some(branch)) => format!(
+                "Remove worktree at '{}' and delete branch '{}'?",
+                selected_wt.path.display(),
+                branch
+            ),
+            _ => format!("Remove worktree at '{}'?", selected_wt.path.display()),
+        };
+
+        if !self.confirm_or_require_yes(&confirm_msg, yes)? {
             println!("Removal cancelled.");
             return Ok(());
         }
 
         self.pji.remove_worktree(RemoveWorktreeRequest {
-            repo_dir,
-            worktree_path: worktree_path.clone(),
+            repo_dir: repo_dir.clone(),
+            worktree_path: selected_wt.path.clone(),
             force,
         })?;
         Self::success_message(&format!(
             "Worktree '{}' removed successfully.",
-            worktree_path.display()
+            selected_wt.path.display()
         ));
+
+        if delete_branch {
+            if let Some(branch) = selected_wt.branch.as_deref() {
+                self.pji
+                    .delete_branch(&repo_dir, branch, force)
+                    .with_context(|| {
+                        format!(
+                            "worktree was removed, but failed to delete branch '{branch}' \
+                             (pass `--force` to force delete an unmerged branch)"
+                        )
+                    })?;
+                Self::success_message(&format!("Branch '{branch}' deleted."));
+            } else {
+                Self::warn_message("Worktree had a detached HEAD; no branch to delete.");
+            }
+        }
         Ok(())
     }
 
@@ -1423,12 +1880,29 @@ impl PjiApp {
         Ok(selection.and_then(|idx| all_worktrees.get(idx).copied()))
     }
 
+    fn try_handoff_to_parent_shell(dir: &Path) -> Result<bool> {
+        let Some(cd_file) = env::var_os(PJI_CD_FILE_ENV) else {
+            return Ok(false);
+        };
+        if cd_file.is_empty() {
+            return Ok(false);
+        }
+        fs::write(&cd_file, dir.to_string_lossy().as_bytes())
+            .with_context(|| format!("failed to write target path to {}", PJI_CD_FILE_ENV))?;
+        Ok(true)
+    }
+
     #[cfg(unix)]
     fn exec_into_dir(&self, dir: &PathBuf) -> Result<()> {
         if !self.options.interactive {
             // In non-interactive mode, return a path the caller can consume
             // instead of replacing the process with an interactive shell.
-            println!("{}", dir.display());
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", dir.display())?;
+            return Ok(());
+        }
+
+        if Self::try_handoff_to_parent_shell(dir)? {
             return Ok(());
         }
 
@@ -1447,7 +1921,12 @@ impl PjiApp {
         if !self.options.interactive {
             // In non-interactive mode, return a path the caller can consume
             // instead of spawning an interactive shell.
-            println!("{}", dir.display());
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", dir.display())?;
+            return Ok(());
+        }
+
+        if Self::try_handoff_to_parent_shell(dir)? {
             return Ok(());
         }
 

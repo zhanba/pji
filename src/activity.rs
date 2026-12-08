@@ -159,6 +159,86 @@ pub(crate) fn unpushed_commit_count(repo_dir: &Path) -> Option<usize> {
     )
 }
 
+/// Snapshot of a repository's working tree and branch sync state obtained from
+/// a single `git status --porcelain=v2 --branch` invocation plus reflog stash count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GitRepoStatus {
+    pub(crate) branch: Option<String>,
+    pub(crate) has_upstream: bool,
+    pub(crate) ahead: usize,
+    pub(crate) behind: usize,
+    pub(crate) staged: usize,
+    pub(crate) unstaged: usize,
+    pub(crate) untracked: usize,
+    pub(crate) stashes: usize,
+}
+
+impl GitRepoStatus {
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.staged > 0 || self.unstaged > 0 || self.untracked > 0
+    }
+}
+
+/// Inspect branch, ahead/behind, dirty counts, and stash count for `repo_dir`.
+pub(crate) fn repo_status(repo_dir: &Path) -> Option<GitRepoStatus> {
+    let stdout = git_stdout(repo_dir, &["status", "--porcelain=v2", "--branch"])?;
+    let mut status = parse_status_porcelain_v2(&stdout);
+    status.stashes = stash_count(repo_dir);
+    Some(status)
+}
+
+fn parse_status_porcelain_v2(output: &str) -> GitRepoStatus {
+    let mut status = GitRepoStatus::default();
+
+    for line in output.lines() {
+        if let Some(head) = line.strip_prefix("# branch.head ") {
+            if head != "(detached)" {
+                status.branch = Some(head.to_string());
+            }
+        } else if line.starts_with("# branch.upstream ") {
+            status.has_upstream = true;
+        } else if let Some(ab) = line.strip_prefix("# branch.ab ") {
+            let mut parts = ab.split_whitespace();
+            if let Some(ahead) = parts.next().and_then(|s| s.strip_prefix('+')) {
+                status.ahead = ahead.parse().unwrap_or(0);
+            }
+            if let Some(behind) = parts.next().and_then(|s| s.strip_prefix('-')) {
+                status.behind = behind.parse().unwrap_or(0);
+            }
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            if let Some(xy) = line.split_whitespace().nth(1) {
+                let mut chars = xy.chars();
+                if chars.next().is_some_and(|x| x != '.') {
+                    status.staged += 1;
+                }
+                if chars.next().is_some_and(|y| y != '.') {
+                    status.unstaged += 1;
+                }
+            }
+        } else if line.starts_with("u ") {
+            status.staged += 1;
+            status.unstaged += 1;
+        } else if line.starts_with("? ") {
+            status.untracked += 1;
+        }
+    }
+
+    status
+}
+
+/// Count git stash entries without spawning a git subprocess by reading the
+/// stash reflog directly.
+fn stash_count(repo_dir: &Path) -> usize {
+    let Some(git_dir) = git_dir(repo_dir) else {
+        return 0;
+    };
+    let stash_log = git_dir.join("logs").join("refs").join("stash");
+    match fs::read_to_string(stash_log) {
+        Ok(content) => content.lines().filter(|l| !l.trim().is_empty()).count(),
+        Err(_) => 0,
+    }
+}
+
 /// Best-effort recursive size of a directory in bytes. Symlinks are not
 /// followed and unreadable entries are skipped.
 pub(crate) fn dir_size(path: &Path) -> u64 {
@@ -297,5 +377,39 @@ mod tests {
         assert_eq!(git_dir(&dir), Some(dir.join("../repo/.git/worktrees/wt1")));
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_status_porcelain_v2_branch_and_changes() {
+        let output = "\
+# branch.oid abcdef
+# branch.head main
+# branch.upstream origin/main
+# branch.ab +2 -1
+1 M. N... 100644 100644 100644 aaa bbb src/a.rs
+1 .M N... 100644 100644 100644 aaa bbb src/b.rs
+2 RM N... 100644 100644 100644 aaa bbb R100 src/c.rs\tsrc/old.rs
+? untracked.txt
+";
+        let status = parse_status_porcelain_v2(output);
+
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert!(status.has_upstream);
+        assert_eq!(status.ahead, 2);
+        assert_eq!(status.behind, 1);
+        assert_eq!(status.staged, 2);
+        assert_eq!(status.unstaged, 2);
+        assert_eq!(status.untracked, 1);
+        assert!(status.is_dirty());
+    }
+
+    #[test]
+    fn parses_detached_clean_status_porcelain_v2() {
+        let output = "# branch.oid abcdef\n# branch.head (detached)\n";
+        let status = parse_status_porcelain_v2(output);
+
+        assert_eq!(status.branch, None);
+        assert!(!status.has_upstream);
+        assert!(!status.is_dirty());
     }
 }

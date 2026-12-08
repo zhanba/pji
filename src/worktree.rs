@@ -1,9 +1,13 @@
 use crate::error::PjiError;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+pub(crate) const WORKTREE_INCLUDE_FILE: &str = ".worktreeinclude";
 
 /// Represents a single git worktree
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitWorktree {
     /// Path to the worktree directory
     pub path: PathBuf,
@@ -34,7 +38,7 @@ impl GitWorktree {
 }
 
 /// Collection of worktrees for a repository
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeList {
     /// The main worktree (where .git is a directory)
     pub main: GitWorktree,
@@ -403,6 +407,109 @@ pub(crate) fn list_remote_branches(repo_dir: &PathBuf) -> Vec<String> {
     }
 }
 
+/// Delete a local git branch (`git branch -d` or `-D` when `force` is true).
+pub(crate) fn delete_branch(repo_dir: &Path, branch: &str, force: bool) -> Result<(), String> {
+    let flag = if force { "-D" } else { "-d" };
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["branch", flag, branch])
+        .output()
+        .map_err(|e| e.to_string())?;
+
+    if !output.status.success() {
+        return Err(command_error_output(&output));
+    }
+
+    Ok(())
+}
+
+/// Copy gitignored files matching `<main_repo>/.worktreeinclude` into `worktree_path`.
+///
+/// Follows the `.worktreeinclude` specification:
+/// - Pattern syntax matches `.gitignore` (`*`, `?`, `**`, `!` negation, `/` anchoring, `#` comments).
+/// - Only files that match `.worktreeinclude` **and** are already ignored by Git's
+///   standard ignore rules are copied, so tracked files are never touched or overwritten.
+pub(crate) fn copy_worktree_includes(
+    main_repo: &Path,
+    worktree_path: &Path,
+) -> Result<Vec<PathBuf>, PjiError> {
+    let include_file = main_repo.join(WORKTREE_INCLUDE_FILE);
+    if !include_file.is_file() {
+        return Ok(Vec::new());
+    }
+
+    let ls_command = format!(
+        "git -C {} ls-files --others --ignored --exclude-from={} -z",
+        main_repo.display(),
+        include_file.display()
+    );
+    let ls_output = Command::new("git")
+        .arg("-C")
+        .arg(main_repo)
+        .arg("ls-files")
+        .arg("--others")
+        .arg("--ignored")
+        .arg(format!("--exclude-from={}", include_file.display()))
+        .arg("-z")
+        .output()?;
+
+    if !ls_output.status.success() {
+        return Err(PjiError::GitCommand {
+            command: ls_command,
+            stderr: command_error_output(&ls_output),
+        });
+    }
+
+    if ls_output.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Intersect with Git's standard ignore rules so only gitignored files are copied.
+    let check_command = format!("git -C {} check-ignore --stdin -z", main_repo.display());
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(main_repo)
+        .args(["check-ignore", "--stdin", "-z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&ls_output.stdout)?;
+    }
+    let check_output = child.wait_with_output()?;
+    // `git check-ignore` exits with status 1 when none of the paths are ignored.
+    if !check_output.status.success() && check_output.status.code() != Some(1) {
+        return Err(PjiError::GitCommand {
+            command: check_command,
+            stderr: command_error_output(&check_output),
+        });
+    }
+
+    let mut copied = Vec::new();
+    for raw_path in check_output.stdout.split(|&b| b == 0) {
+        if raw_path.is_empty() {
+            continue;
+        }
+        let rel = PathBuf::from(String::from_utf8_lossy(raw_path).as_ref());
+        let src = main_repo.join(&rel);
+        let dst = worktree_path.join(&rel);
+        if !src.is_file() || dst.exists() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&src, &dst)?;
+        copied.push(rel);
+    }
+
+    copied.sort();
+    Ok(copied)
+}
+
 /// Prune stale worktree information
 pub(crate) fn prune_worktrees(repo_dir: &PathBuf) -> Result<String, String> {
     let output = Command::new("git")
@@ -529,5 +636,75 @@ locked
             prunable: false,
         };
         assert_eq!(detached_wt.display_name(), "abc123de");
+    }
+
+    #[test]
+    fn copy_worktree_includes_copies_only_gitignored_matching_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("pji-wt-include-{nanos}"));
+        let main_repo = base.join("main");
+        let target_wt = base.join("wt");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        std::fs::create_dir_all(&target_wt).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&main_repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {:?} failed", args);
+        };
+
+        run_git(&["init", "-q"]);
+        std::fs::write(
+            main_repo.join(".gitignore"),
+            ".env\n.env.*\nconfig/*.local.json\nsecret.txt\n",
+        )
+        .unwrap();
+        std::fs::write(
+            main_repo.join(".worktreeinclude"),
+            "# copy env and local config\n.env\n.env.*\n!.env.example\nconfig/*.local.json\ntracked.txt\nunignored.txt\n",
+        )
+        .unwrap();
+        std::fs::write(main_repo.join("tracked.txt"), "tracked").unwrap();
+        std::fs::write(main_repo.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(main_repo.join(".env.local"), "LOCAL=1").unwrap();
+        std::fs::write(main_repo.join(".env.example"), "EXAMPLE=1").unwrap();
+        std::fs::write(main_repo.join("secret.txt"), "not in include").unwrap();
+        std::fs::write(main_repo.join("unignored.txt"), "not gitignored").unwrap();
+        std::fs::create_dir_all(main_repo.join("config")).unwrap();
+        std::fs::write(main_repo.join("config/app.local.json"), "{}").unwrap();
+
+        run_git(&["add", ".gitignore", ".worktreeinclude", "tracked.txt"]);
+
+        let copied = copy_worktree_includes(&main_repo, &target_wt).unwrap();
+
+        assert_eq!(
+            copied,
+            vec![
+                PathBuf::from(".env"),
+                PathBuf::from(".env.local"),
+                PathBuf::from("config/app.local.json"),
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(target_wt.join(".env")).unwrap(),
+            "SECRET=1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target_wt.join("config/app.local.json")).unwrap(),
+            "{}"
+        );
+        assert!(!target_wt.join(".env.example").exists());
+        assert!(!target_wt.join("secret.txt").exists());
+        assert!(!target_wt.join("unignored.txt").exists());
+        assert!(!target_wt.join("tracked.txt").exists());
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

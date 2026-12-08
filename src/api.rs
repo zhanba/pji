@@ -4,11 +4,11 @@ use crate::{
     constant::DEFAULT_STALE_IDLE_DAYS,
     error::PjiError,
     repo::{GitProtocol, GitURI, PjiRepo},
-    util::{list_dir, parse_git_url, try_get_repo_from_dir},
+    util::{expand_git_shorthand, list_dir, parse_git_url, try_get_repo_from_dir},
     worktree::{
-        self, add_worktree, get_default_worktree_path, get_main_repo_from_worktree,
-        is_linked_worktree, list_local_branches, list_remote_branches, list_worktrees,
-        prune_worktrees, remove_worktree,
+        self, add_worktree, copy_worktree_includes, delete_branch, get_default_worktree_path,
+        get_main_repo_from_worktree, is_linked_worktree, list_local_branches, list_remote_branches,
+        list_worktrees, prune_worktrees, remove_worktree,
     },
 };
 use chrono::{DateTime, Utc};
@@ -96,6 +96,64 @@ impl Repository {
             _ => None,
         }
     }
+}
+
+/// Options for [`Pji::clone_repository_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct CloneOptions {
+    /// Pass `--depth <N>` to `git clone` for shallow clones.
+    pub depth: Option<u32>,
+    /// Inherit stdin/stdout/stderr so `git clone` renders progress directly to the terminal.
+    pub inherit_stdio: bool,
+}
+
+/// Options for [`Pji::status`].
+#[derive(Debug, Clone, Default)]
+pub struct StatusOptions {
+    /// Restrict the scan to repositories under a specific root directory.
+    pub root: Option<PathBuf>,
+    /// Include clean repositories in [`StatusReport::entries`].
+    pub include_clean: bool,
+}
+
+/// Health snapshot of a single registered repository.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoStatus {
+    pub repo: Repository,
+    pub missing: bool,
+    pub branch: Option<String>,
+    pub has_upstream: bool,
+    pub ahead: usize,
+    pub behind: usize,
+    pub dirty: bool,
+    pub staged: usize,
+    pub unstaged: usize,
+    pub untracked: usize,
+    pub stashes: usize,
+    pub linked_worktrees: usize,
+    /// True when git status could not be read for an existing directory.
+    pub unreadable: bool,
+}
+
+impl RepoStatus {
+    /// True when this repository has uncommitted work, unsynced commits,
+    /// stashes, linked worktrees, or cannot be read.
+    pub fn needs_attention(&self) -> bool {
+        self.missing
+            || self.unreadable
+            || self.dirty
+            || self.ahead > 0
+            || self.behind > 0
+            || self.stashes > 0
+            || self.linked_worktrees > 0
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusReport {
+    pub entries: Vec<RepoStatus>,
+    pub scanned: usize,
+    pub attention_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +317,42 @@ impl Pji {
         }
     }
 
+    pub fn remove_root(&mut self, root: impl AsRef<Path>) -> bool {
+        let root = root.as_ref();
+        let before = self.config.roots.len();
+        self.config.roots.retain(|existing| existing != root);
+        self.config.roots.len() != before
+    }
+
+    pub fn default_host(&self) -> &str {
+        self.config.default_host()
+    }
+
+    pub fn set_default_host(&mut self, host: Option<String>) {
+        self.config.default_host = host
+            .map(|h| h.trim().trim_end_matches('/').to_string())
+            .filter(|h| !h.is_empty());
+    }
+
+    pub fn default_protocol(&self) -> Protocol {
+        Protocol::from(self.config.default_protocol())
+    }
+
+    pub fn set_default_protocol(&mut self, protocol: Option<Protocol>) {
+        self.config.default_protocol = protocol.map(GitProtocol::from);
+    }
+
+    /// Expand a repository shorthand like `owner/repo` into a full Git URL
+    /// using the configured `default_host` and `default_protocol`. Full URLs
+    /// are returned unchanged.
+    pub fn expand_git_url(&self, input: &str) -> String {
+        expand_git_shorthand(
+            input,
+            self.config.default_host(),
+            &self.config.default_protocol(),
+        )
+    }
+
     pub fn repositories(&self) -> Vec<Repository> {
         self.metadata
             .repos
@@ -295,10 +389,12 @@ impl Pji {
     }
 
     pub fn repository_path(root: impl AsRef<Path>, git: &GitUrl) -> PathBuf {
-        root.as_ref()
-            .join(&git.hostname)
-            .join(&git.owner)
-            .join(&git.name)
+        let mut path = root.as_ref().join(&git.hostname);
+        for segment in git.owner.split('/') {
+            path.push(segment);
+        }
+        path.push(&git.name);
+        path
     }
 
     pub fn is_repository_registered(
@@ -329,6 +425,15 @@ impl Pji {
         url: &str,
         root: impl AsRef<Path>,
     ) -> Result<Repository, PjiError> {
+        self.clone_repository_with_options(url, root, &CloneOptions::default())
+    }
+
+    pub fn clone_repository_with_options(
+        &mut self,
+        url: &str,
+        root: impl AsRef<Path>,
+        options: &CloneOptions,
+    ) -> Result<Repository, PjiError> {
         let repo = PjiRepo::try_new(url, root.as_ref())?;
         if self.metadata.has_repo(&repo) {
             return Err(PjiError::RepositoryAlreadyRegistered(repo.dir));
@@ -337,16 +442,31 @@ impl Pji {
         if let Some(parent) = repo.dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let output = Command::new("git")
-            .args(["clone", &repo.git_uri.uri])
-            .arg(&repo.dir)
-            .output()?;
 
-        if !output.status.success() {
-            return Err(PjiError::GitCommand {
-                command: format!("git clone {} {}", repo.git_uri.uri, repo.dir.display()),
-                stderr: command_error_output(&output),
-            });
+        let mut cmd = Command::new("git");
+        cmd.arg("clone");
+        if let Some(depth) = options.depth {
+            cmd.arg("--depth").arg(depth.to_string());
+        }
+        cmd.arg(&repo.git_uri.uri).arg(&repo.dir);
+
+        let command_str = format!("git clone {} {}", repo.git_uri.uri, repo.dir.display());
+        if options.inherit_stdio {
+            let status = cmd.status()?;
+            if !status.success() {
+                return Err(PjiError::GitCommand {
+                    command: command_str,
+                    stderr: format!("exit status {status}"),
+                });
+            }
+        } else {
+            let output = cmd.output()?;
+            if !output.status.success() {
+                return Err(PjiError::GitCommand {
+                    command: command_str,
+                    stderr: command_error_output(&output),
+                });
+            }
         }
 
         self.metadata.add_repo(&repo);
@@ -494,6 +614,36 @@ impl Pji {
         }
     }
 
+    /// Inspect working tree health across all registered repositories in parallel.
+    pub fn status(&self, options: &StatusOptions) -> StatusReport {
+        let mut repos = self.repositories_by_last_opened();
+        if let Some(root) = &options.root {
+            repos.retain(|repo| &repo.root == root);
+        }
+        let scanned = repos.len();
+
+        let statuses = parallel_map(&repos, |repo| inspect_repo_status(repo.clone()));
+        let attention_count = statuses
+            .iter()
+            .filter(|entry| entry.needs_attention())
+            .count();
+
+        let entries = if options.include_clean {
+            statuses
+        } else {
+            statuses
+                .into_iter()
+                .filter(RepoStatus::needs_attention)
+                .collect()
+        };
+
+        StatusReport {
+            entries,
+            scanned,
+            attention_count,
+        }
+    }
+
     pub fn resolve_repository(&self, cwd: impl AsRef<Path>) -> Option<Repository> {
         let cwd = cwd.as_ref();
         let resolved_dir = resolve_git_dir(cwd).unwrap_or_else(|| cwd.to_path_buf());
@@ -572,6 +722,31 @@ impl Pji {
         )
     }
 
+    pub fn copy_worktree_includes(
+        &self,
+        repo_dir: impl AsRef<Path>,
+        worktree_path: impl AsRef<Path>,
+    ) -> Result<Vec<PathBuf>, PjiError> {
+        copy_worktree_includes(repo_dir.as_ref(), worktree_path.as_ref())
+    }
+
+    pub fn delete_branch(
+        &self,
+        repo_dir: impl AsRef<Path>,
+        branch: &str,
+        force: bool,
+    ) -> Result<(), PjiError> {
+        delete_branch(repo_dir.as_ref(), branch, force).map_err(|stderr| PjiError::GitCommand {
+            command: format!(
+                "git -C {} branch {} {}",
+                repo_dir.as_ref().display(),
+                if force { "-D" } else { "-d" },
+                branch
+            ),
+            stderr,
+        })
+    }
+
     pub fn prune_worktrees(&self, repo_dir: impl AsRef<Path>) -> Result<String, PjiError> {
         prune_worktrees(&repo_dir.as_ref().to_path_buf()).map_err(|stderr| PjiError::GitCommand {
             command: format!("git -C {} worktree prune -v", repo_dir.as_ref().display()),
@@ -585,6 +760,69 @@ impl Pji {
 
     pub fn remote_branches(&self, repo_dir: impl AsRef<Path>) -> Vec<String> {
         list_remote_branches(&repo_dir.as_ref().to_path_buf())
+    }
+}
+
+fn inspect_repo_status(repo: Repository) -> RepoStatus {
+    if !repo.dir.exists() {
+        return RepoStatus {
+            repo,
+            missing: true,
+            branch: None,
+            has_upstream: false,
+            ahead: 0,
+            behind: 0,
+            dirty: false,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            stashes: 0,
+            linked_worktrees: 0,
+            unreadable: false,
+        };
+    }
+
+    let linked_worktrees = if worktree::may_have_linked_worktrees(&repo.dir) {
+        list_worktrees(&repo.dir)
+            .ok()
+            .flatten()
+            .map(|wts| wts.linked.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    match activity::repo_status(&repo.dir) {
+        Some(git_status) => RepoStatus {
+            dirty: git_status.is_dirty(),
+            branch: git_status.branch,
+            has_upstream: git_status.has_upstream,
+            ahead: git_status.ahead,
+            behind: git_status.behind,
+            staged: git_status.staged,
+            unstaged: git_status.unstaged,
+            untracked: git_status.untracked,
+            stashes: git_status.stashes,
+            linked_worktrees,
+            missing: false,
+            unreadable: false,
+            repo,
+        },
+        None => RepoStatus {
+            repo,
+            missing: false,
+            branch: None,
+            has_upstream: false,
+            ahead: 0,
+            behind: 0,
+            dirty: false,
+            staged: 0,
+            unstaged: 0,
+            untracked: 0,
+            stashes: 0,
+            linked_worktrees,
+            unreadable: true,
+        },
     }
 }
 
@@ -602,55 +840,15 @@ fn scan_root(root: &Path) -> Result<ScanReport, PjiError> {
     let mut issues = Vec::new();
 
     for hostname_dir in list_dir(&root.to_path_buf())? {
-        for user_dir in list_dir(&hostname_dir)? {
-            for repo_dir in list_dir(&user_dir)? {
-                if is_linked_worktree(&repo_dir) || is_worktree_dir(&repo_dir) {
-                    continue;
-                }
-
-                let repo_url = match try_get_repo_from_dir(&repo_dir) {
-                    Ok(Some(repo_url)) => repo_url,
-                    Ok(None) => {
-                        invalid_paths.push(repo_dir.clone());
-                        issues.push(ScanIssue {
-                            path: repo_dir,
-                            message: "remote.origin.url not found".to_string(),
-                        });
-                        continue;
-                    }
-                    Err(PjiError::Io(err)) => return Err(PjiError::Io(err)),
-                    Err(err) => {
-                        invalid_paths.push(repo_dir.clone());
-                        issues.push(ScanIssue {
-                            path: repo_dir,
-                            message: err.to_string(),
-                        });
-                        continue;
-                    }
-                };
-
-                let repo = match PjiRepo::try_new(&repo_url, root) {
-                    Ok(repo) => repo,
-                    Err(err) => {
-                        invalid_paths.push(repo_dir.clone());
-                        issues.push(ScanIssue {
-                            path: repo_dir,
-                            message: err.to_string(),
-                        });
-                        continue;
-                    }
-                };
-                if repo.dir == repo_dir {
-                    added.push(repo.into());
-                } else {
-                    invalid_paths.push(repo_dir.clone());
-                    issues.push(ScanIssue {
-                        path: repo_dir,
-                        message: "repository remote does not match pji directory layout"
-                            .to_string(),
-                    });
-                }
-            }
+        for owner_dir in list_dir(&hostname_dir)? {
+            scan_namespace_dir(
+                root,
+                &owner_dir,
+                0,
+                &mut added,
+                &mut invalid_paths,
+                &mut issues,
+            )?;
         }
     }
 
@@ -659,6 +857,91 @@ fn scan_root(root: &Path) -> Result<ScanReport, PjiError> {
         invalid_paths,
         issues,
     })
+}
+
+/// Descend through owner/subgroup directories under a hostname directory until
+/// hitting git repositories. This handles both standard `owner/repo` layouts
+/// and nested GitLab subgroups (`org/team/repo`) while skipping worktrees.
+fn scan_namespace_dir(
+    root: &Path,
+    namespace_dir: &Path,
+    depth: usize,
+    added: &mut Vec<Repository>,
+    invalid_paths: &mut Vec<PathBuf>,
+    issues: &mut Vec<ScanIssue>,
+) -> Result<(), PjiError> {
+    const MAX_SUBGROUP_DEPTH: usize = 5;
+
+    for candidate in list_dir(&namespace_dir.to_path_buf())? {
+        if is_linked_worktree(&candidate) || is_worktree_dir(&candidate) {
+            continue;
+        }
+
+        if candidate.join(".git").is_dir() {
+            register_scanned_repo(root, candidate, added, invalid_paths, issues)?;
+            continue;
+        }
+
+        let children = list_dir(&candidate)?;
+        if !children.is_empty() && depth < MAX_SUBGROUP_DEPTH {
+            scan_namespace_dir(root, &candidate, depth + 1, added, invalid_paths, issues)?;
+        } else {
+            register_scanned_repo(root, candidate, added, invalid_paths, issues)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn register_scanned_repo(
+    root: &Path,
+    repo_dir: PathBuf,
+    added: &mut Vec<Repository>,
+    invalid_paths: &mut Vec<PathBuf>,
+    issues: &mut Vec<ScanIssue>,
+) -> Result<(), PjiError> {
+    let repo_url = match try_get_repo_from_dir(&repo_dir) {
+        Ok(Some(repo_url)) => repo_url,
+        Ok(None) => {
+            invalid_paths.push(repo_dir.clone());
+            issues.push(ScanIssue {
+                path: repo_dir,
+                message: "remote.origin.url not found".to_string(),
+            });
+            return Ok(());
+        }
+        Err(PjiError::Io(err)) => return Err(PjiError::Io(err)),
+        Err(err) => {
+            invalid_paths.push(repo_dir.clone());
+            issues.push(ScanIssue {
+                path: repo_dir,
+                message: err.to_string(),
+            });
+            return Ok(());
+        }
+    };
+
+    let repo = match PjiRepo::try_new(&repo_url, root) {
+        Ok(repo) => repo,
+        Err(err) => {
+            invalid_paths.push(repo_dir.clone());
+            issues.push(ScanIssue {
+                path: repo_dir,
+                message: err.to_string(),
+            });
+            return Ok(());
+        }
+    };
+    if repo.dir == repo_dir {
+        added.push(repo.into());
+    } else {
+        invalid_paths.push(repo_dir.clone());
+        issues.push(ScanIssue {
+            path: repo_dir,
+            message: "repository remote does not match pji directory layout".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Rank a repository by how often *and* how recently it was opened.

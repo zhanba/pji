@@ -15,6 +15,7 @@ anyhow = "1"
 arboard = "3.6.1"
 chrono = { version = "0.4.44", features = ["serde"] }
 clap = { version = "4.6.1", features = ["derive"] }
+clap_complete = "4.6.0"
 comfy-table = "7.2.2"
 confy = "2.0.0"
 dialoguer = { version = "0.12.0", features = ["fuzzy-select"] }

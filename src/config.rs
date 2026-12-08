@@ -8,18 +8,24 @@ use crate::{
         APP_CONFIG_NAME, APP_DATA_NAME, APP_METADATA_VERSION_V1, APP_NAME, DEFAULT_WORKSPACE_NAME,
     },
     error::PjiError,
-    repo::PjiRepo,
+    repo::{GitProtocol, PjiRepo},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PjiConfig {
     pub roots: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_protocol: Option<GitProtocol>,
 }
 
 impl Default for PjiConfig {
     fn default() -> Self {
         Self {
             roots: vec![Self::fallback_default_root()],
+            default_host: None,
+            default_protocol: None,
         }
     }
 }
@@ -42,6 +48,14 @@ impl PjiConfig {
         UserDirs::new()
             .map(|dirs| dirs.home_dir().join(DEFAULT_WORKSPACE_NAME))
             .unwrap_or_else(|| PathBuf::from(DEFAULT_WORKSPACE_NAME))
+    }
+
+    pub(crate) fn default_host(&self) -> &str {
+        self.default_host.as_deref().unwrap_or("github.com")
+    }
+
+    pub(crate) fn default_protocol(&self) -> GitProtocol {
+        self.default_protocol.clone().unwrap_or(GitProtocol::Ssh)
     }
 
     pub(crate) fn save(&self) -> Result<(), ConfyError> {

@@ -17,6 +17,23 @@ or
 brew install zhanba/tap/pji
 ```
 
+### Shell Integration (Optional, Recommended)
+
+Without shell integration, jumping to a repository spawns a subshell. Add one line to your shell config so `pji` changes directory directly in your current shell (while keeping interactive fuzzy search):
+
+```sh
+# ~/.zshrc
+eval "$(pji init zsh)"
+
+# ~/.bashrc
+eval "$(pji init bash)"
+
+# ~/.config/fish/config.fish
+pji init fish | source
+```
+
+You can also generate Tab completions with `pji completions <zsh|bash|fish>`.
+
 ## Usage
 
 ### Global Options
@@ -31,13 +48,16 @@ brew install zhanba/tap/pji
 | Command | Description |
 |---------|-------------|
 | `pji [QUERY]` | Fuzzy find and cd into a repository (default, ranked by frecency) |
-| `pji add <URL>` | Clone and register a repository |
+| `pji add <URL\|OWNER/REPO>` | Clone and register a repository (`--depth N`, `--cd`) |
 | `pji remove [QUERY] [-y]` | Select and remove a repository |
-| `pji list [-l]` | List repositories (`-l` for compact table with worktrees and open counts) |
-| `pji scan` | Discover and add existing repositories |
+| `pji list [-l\|--json] [--sort ...]` | List repositories (`-l` table, `--json`, `--sort recent\|frecency\|name\|opens`) |
+| `pji status [-a] [--json]` | Parallel git health overview (dirty, ahead/behind, stashes, worktrees) |
+| `pji scan` | Discover and add existing repositories (including GitLab subgroups) |
 | `pji stale [OPTIONS]` | Find (and optionally prune) repositories with no recent git activity |
 | `pji skill <SUBCOMMAND>` | Show, install, or uninstall the bundled AI agent skill |
-| `pji config [ROOT]` | Configure root directories |
+| `pji config [show\|add\|remove\|set]` | View or edit root directories and default host/protocol |
+| `pji init <zsh\|bash\|fish>` | Print shell integration wrapper for direct `cd` |
+| `pji completions <SHELL>` | Generate shell completion scripts |
 | `pji clean` | Remove pji metadata and config |
 
 ### Open in Browser
@@ -53,10 +73,24 @@ brew install zhanba/tap/pji
 | Command | Description |
 |---------|-------------|
 | `pji wt` | Switch between worktrees (default) |
-| `pji wt add [BRANCH]` | Create a worktree |
-| `pji wt list` | List all worktrees |
-| `pji wt remove [WORKTREE] [-y]` | Remove a worktree |
+| `pji wt add [BRANCH] [--no-include]` | Create a worktree (auto-copies matching ignored files via `.worktreeinclude`) |
+| `pji wt list [QUERY] [--json]` | List all worktrees |
+| `pji wt remove [WORKTREE] [-d] [-f] [-y]` | Remove a worktree (`-d` also deletes its local branch) |
 | `pji wt prune` | Clean up stale worktree info |
+
+#### `.worktreeinclude`
+
+If a repository has a `.worktreeinclude` file at its root (using standard `.gitignore` syntax, including `#` comments and `!` negation), `pji wt add` automatically copies files that match **both** `.worktreeinclude` and Git's ignore rules (such as `.env` or `.env.local`) from the main repository into the newly created worktree. Tracked files are never overwritten. Pass `--no-include` to skip copying.
+
+### Repository Health (`pji status`)
+
+Check dirty working trees, unpushed/behind commits, stashes, and linked worktrees across all registered repositories in parallel:
+
+```sh
+pji status          # Only show repositories that need attention
+pji status --all    # Include clean repositories
+pji status --json   # Machine-readable JSON report
+```
 
 ### Stale Repositories (`pji stale`)
 
@@ -167,18 +201,22 @@ library callers should make their own selection and confirmation decisions.
 The API is split into a few groups:
 
 - State: `Pji::load`, `Pji::save`, `Pji::roots`, `Pji::add_root`,
+  `Pji::remove_root`, `Pji::default_host`, `Pji::default_protocol`,
   `Pji::repositories`, `Pji::repositories_by_last_opened`, and
   `Pji::repositories_by_frecency` read and write pji's config and metadata.
-- Repository helpers: `GitUrl::parse`, `Pji::parse_git_url`, and
-  `Pji::repository_path` parse URLs and compute pji's on-disk layout without
-  running git.
-- Repository operations: `clone_repository`, `unregister_repository`,
-  `is_repository_registered`, `find_repositories`, `scan`, `stale`,
-  `resolve_repository`, `record_open`, and `mark_repository_opened` manage
-  repository metadata, activity analysis, and discovery.
+- Repository helpers: `GitUrl::parse`, `Pji::parse_git_url`,
+  `Pji::expand_git_url`, and `Pji::repository_path` parse URLs (including
+  GitLab subgroups and `owner/repo` shorthand) and compute pji's on-disk layout
+  without running git.
+- Repository operations: `clone_repository`, `clone_repository_with_options`,
+  `unregister_repository`, `is_repository_registered`, `find_repositories`,
+  `scan`, `status`, `stale`, `resolve_repository`, `record_open`, and
+  `mark_repository_opened` manage repository metadata, health/activity analysis,
+  and discovery.
 - Worktree operations: `list_worktrees`, `default_worktree_path`,
-  `add_worktree`, `remove_worktree`, `prune_worktrees`, `local_branches`, and
-  `remote_branches` wrap git worktree and branch commands.
+  `add_worktree`, `copy_worktree_includes`, `remove_worktree`, `delete_branch`,
+  `prune_worktrees`, `local_branches`, and `remote_branches` wrap git worktree
+  and branch commands.
 
 Methods that mutate config or metadata do not automatically save every change.
 Call `pji.save()?` after changes you want to persist. Methods that run git

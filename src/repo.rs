@@ -40,10 +40,11 @@ impl PjiRepo {
     pub(crate) fn try_new(repo_uri: &str, root: &Path) -> Result<Self, PjiError> {
         let git_uri =
             parse_git_url(repo_uri).ok_or_else(|| PjiError::InvalidGitUrl(repo_uri.to_string()))?;
-        let repo_dir = root
-            .join(&git_uri.hostname)
-            .join(&git_uri.user)
-            .join(&git_uri.repo);
+        let mut repo_dir = root.join(&git_uri.hostname);
+        for segment in git_uri.user.split('/') {
+            repo_dir.push(segment);
+        }
+        repo_dir.push(&git_uri.repo);
         Ok(Self {
             git_uri,
             dir: repo_dir,

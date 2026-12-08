@@ -1,12 +1,15 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::Shell as CompletionShell;
 use dialoguer::console::{user_attended, user_attended_stderr};
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 
 mod app;
+mod shell;
 mod skill;
 
-use app::{AppOptions, PjiApp};
+use app::{AppOptions, ConfigProtocol, ListSort, PjiApp};
+use shell::InitShell;
 use skill::SkillArgs;
 
 /// A CLI for managing, finding, and opening Git repositories.
@@ -31,15 +34,18 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Configure the root directory for your repositories
-    Config {
-        /// Root directory to add
-        root: Option<PathBuf>,
-    },
-    /// Add a git repository
+    /// Configure root directories and default preferences
+    Config(ConfigArgs),
+    /// Add (clone and register) a git repository (accepts full URL or `owner/repo` shorthand)
     Add {
-        /// git repository url
+        /// Git repository URL or `owner/repo` shorthand
         git: String,
+        /// Create a shallow clone with history truncated to N commits
+        #[arg(long, value_name = "N")]
+        depth: Option<u32>,
+        /// Enter the cloned repository directory afterwards
+        #[arg(long)]
+        cd: bool,
     },
     /// Remove a git repository
     Remove {
@@ -51,13 +57,29 @@ enum Commands {
     },
     /// List all git repositories
     List {
-        #[arg(short, long)]
+        /// Show compact table with worktrees and open counts
+        #[arg(short, long, conflicts_with = "json")]
         long: bool,
+        /// Print the repository list as JSON
+        #[arg(long)]
+        json: bool,
+        /// Sort order for the repository list
+        #[arg(long, value_enum, default_value_t = ListSort::Recent)]
+        sort: ListSort,
     },
     /// Fuzzy search for git repositories
     Find { query: Option<String> },
     /// Scan all git repositories in the root directory and save their information
     Scan,
+    /// Check git health (dirty, ahead/behind, stashes, worktrees) across repositories
+    Status {
+        /// Include clean repositories in the report
+        #[arg(short, long)]
+        all: bool,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// List repositories that show no recent activity
     Stale {
         /// Minimum number of days without activity
@@ -88,6 +110,58 @@ enum Commands {
     Worktree(WorktreeArgs),
     /// Show, install, or uninstall the pji AI agent skill
     Skill(SkillArgs),
+    /// Print shell integration snippet so `pji` can cd directly in the current shell
+    Init {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: InitShell,
+    },
+    /// Generate shell completion scripts
+    Completions {
+        /// Target shell
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+}
+
+#[derive(Debug, Args)]
+#[command(flatten_help = true)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    command: Option<ConfigCommands>,
+
+    /// Root directory to add (shorthand for `pji config add <ROOT>`)
+    root: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigCommands {
+    /// Show configured roots and defaults
+    #[command(alias = "list")]
+    Show {
+        /// Print configuration as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a root directory
+    Add {
+        /// Root directory path
+        root: PathBuf,
+    },
+    /// Remove a root directory from configuration (does not delete files on disk)
+    Remove {
+        /// Root directory path to remove
+        root: PathBuf,
+    },
+    /// Set default host or protocol used for `owner/repo` shorthand in `pji add`
+    Set {
+        /// Default git host (e.g. github.com, gitlab.com)
+        #[arg(long, value_name = "HOST")]
+        default_host: Option<String>,
+        /// Default protocol for shorthand URLs
+        #[arg(long, value_enum)]
+        default_protocol: Option<ConfigProtocol>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -103,6 +177,9 @@ enum WorktreeCommands {
     List {
         /// Optional query to filter/select repository
         query: Option<String>,
+        /// Print worktrees as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Fuzzy select and switch to a worktree
     #[command(alias = "sw")]
@@ -123,17 +200,23 @@ enum WorktreeCommands {
         /// Create a new branch
         #[arg(long)]
         new_branch: bool,
+        /// Skip copying gitignored files listed in `.worktreeinclude`
+        #[arg(long)]
+        no_include: bool,
     },
     /// Remove a worktree
     Remove {
         /// Path or name of the worktree to remove
         worktree: Option<String>,
-        /// Force removal even if worktree is dirty
+        /// Force removal even if worktree is dirty (also force-deletes branch with `-d`)
         #[arg(short, long)]
         force: bool,
         /// Skip confirmation prompt
         #[arg(short = 'y', long)]
         yes: bool,
+        /// Also delete the worktree's local git branch after removal
+        #[arg(short = 'd', long)]
+        delete_branch: bool,
     },
     /// Clean up stale worktree information
     Prune,
@@ -191,8 +274,14 @@ fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let interactive = !cli.non_interactive && terminal_is_interactive();
 
-    if let Some(Commands::Skill(args)) = cli.command {
-        return skill::run(args, interactive);
+    match cli.command {
+        Some(Commands::Skill(args)) => return skill::run(args, interactive),
+        Some(Commands::Init { shell }) => return shell::print_init_script(shell),
+        Some(Commands::Completions { shell }) => {
+            let mut cmd = Cli::command();
+            return shell::print_completions(shell, &mut cmd);
+        }
+        _ => {}
     }
 
     let app_options = AppOptions {
@@ -203,23 +292,33 @@ fn run() -> anyhow::Result<()> {
 
     match cli.command {
         Some(command) => match command {
-            Commands::Config { root } => {
-                app.start_config(root)?;
-            }
-            Commands::Add { git } => {
-                app.add(git.as_str())?;
+            Commands::Config(args) => match args.command {
+                Some(ConfigCommands::Show { json }) => app.config_show(json)?,
+                Some(ConfigCommands::Add { root }) => app.start_config(Some(root))?,
+                Some(ConfigCommands::Remove { root }) => app.config_remove_root(root)?,
+                Some(ConfigCommands::Set {
+                    default_host,
+                    default_protocol,
+                }) => app.config_set(default_host, default_protocol)?,
+                None => app.start_config(args.root)?,
+            },
+            Commands::Add { git, depth, cd } => {
+                app.add(git.as_str(), depth, cd)?;
             }
             Commands::Remove { query, yes } => {
                 app.remove(query.as_deref(), yes)?;
             }
-            Commands::List { long } => {
-                app.list(long)?;
+            Commands::List { long, json, sort } => {
+                app.list(long, json, sort)?;
             }
             Commands::Find { query } => {
                 app.find(query.as_deref().unwrap_or(""))?;
             }
             Commands::Scan => {
                 app.scan()?;
+            }
+            Commands::Status { all, json } => {
+                app.status(all, json)?;
             }
             Commands::Stale {
                 days,
@@ -251,8 +350,8 @@ fn run() -> anyhow::Result<()> {
                     .command
                     .unwrap_or(WorktreeCommands::Switch { query: None });
                 match wt_cmd {
-                    WorktreeCommands::List { query } => {
-                        app.worktree_list(query)?;
+                    WorktreeCommands::List { query, json } => {
+                        app.worktree_list(query, json)?;
                     }
                     WorktreeCommands::Switch { query } => {
                         app.worktree_switch(query)?;
@@ -262,22 +361,26 @@ fn run() -> anyhow::Result<()> {
                         path,
                         base,
                         new_branch,
+                        no_include,
                     } => {
-                        app.worktree_add(branch, path, base, new_branch)?;
+                        app.worktree_add(branch, path, base, new_branch, no_include)?;
                     }
                     WorktreeCommands::Remove {
                         worktree,
                         force,
                         yes,
+                        delete_branch,
                     } => {
-                        app.worktree_remove(worktree, force, yes)?;
+                        app.worktree_remove(worktree, force, yes, delete_branch)?;
                     }
                     WorktreeCommands::Prune => {
                         app.worktree_prune()?;
                     }
                 }
             }
-            Commands::Skill(_) => unreachable!("handled before initializing PjiApp"),
+            Commands::Skill(_) | Commands::Init { .. } | Commands::Completions { .. } => {
+                unreachable!("handled before initializing PjiApp")
+            }
         },
         None => {
             // Default to find command when no subcommand is provided
@@ -367,5 +470,24 @@ mod tests {
         assert!(
             Cli::try_parse_from(["pji", "skill", "install", "--dir", "/tmp", "--project"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_new_status_list_add_wt_config_and_init_flags() {
+        assert!(Cli::try_parse_from(["pji", "status", "--all", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["pji", "list", "--json", "--sort", "frecency"]).is_ok());
+        assert!(Cli::try_parse_from(["pji", "list", "-l", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["pji", "add", "zhanba/pji", "--depth", "1", "--cd"]).is_ok());
+        assert!(Cli::try_parse_from(["pji", "wt", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["pji", "wt", "add", "feat/x", "--no-include"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["pji", "wt", "remove", "feat/x", "-d", "--yes"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["pji", "config", "show", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["pji", "config", "set", "--default-protocol", "https"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["pji", "init", "zsh"]).is_ok());
+        assert!(Cli::try_parse_from(["pji", "completions", "zsh"]).is_ok());
     }
 }
