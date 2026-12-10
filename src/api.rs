@@ -4,7 +4,10 @@ use crate::{
     constant::DEFAULT_STALE_IDLE_DAYS,
     error::PjiError,
     repo::{GitProtocol, GitURI, PjiRepo},
-    util::{expand_git_shorthand, list_dir, parse_git_url, try_get_repo_from_dir},
+    util::{
+        expand_git_shorthand, list_dir, parse_git_url, prune_empty_parent_dirs,
+        try_get_repo_from_dir,
+    },
     worktree::{
         self, add_worktree, copy_worktree_includes, delete_branch, get_default_worktree_path,
         get_main_repo_from_worktree, is_linked_worktree, list_local_branches, list_remote_branches,
@@ -397,6 +400,15 @@ impl Pji {
         path
     }
 
+    /// Remove empty parent directories between `dir` and `root` (exclusive).
+    ///
+    /// Useful after removing a repository so empty owner/group (including
+    /// nested GitLab subgroups) and hostname directories under `root` are
+    /// cleaned up without ever removing `root` itself.
+    pub fn prune_empty_parent_dirs(dir: impl AsRef<Path>, root: impl AsRef<Path>) -> Vec<PathBuf> {
+        prune_empty_parent_dirs(dir.as_ref(), root.as_ref())
+    }
+
     pub fn is_repository_registered(
         &self,
         url: &str,
@@ -451,22 +463,33 @@ impl Pji {
         cmd.arg(&repo.git_uri.uri).arg(&repo.dir);
 
         let command_str = format!("git clone {} {}", repo.git_uri.uri, repo.dir.display());
-        if options.inherit_stdio {
-            let status = cmd.status()?;
-            if !status.success() {
-                return Err(PjiError::GitCommand {
-                    command: command_str,
-                    stderr: format!("exit status {status}"),
-                });
-            }
+        let clone_result = if options.inherit_stdio {
+            cmd.status().map_err(PjiError::from).and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(PjiError::GitCommand {
+                        command: command_str,
+                        stderr: format!("exit status {status}"),
+                    })
+                }
+            })
         } else {
-            let output = cmd.output()?;
-            if !output.status.success() {
-                return Err(PjiError::GitCommand {
-                    command: command_str,
-                    stderr: command_error_output(&output),
-                });
-            }
+            cmd.output().map_err(PjiError::from).and_then(|output| {
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    Err(PjiError::GitCommand {
+                        command: command_str,
+                        stderr: command_error_output(&output),
+                    })
+                }
+            })
+        };
+
+        if let Err(err) = clone_result {
+            Self::prune_empty_parent_dirs(&repo.dir, root.as_ref());
+            return Err(err);
         }
 
         self.metadata.add_repo(&repo);
@@ -1367,5 +1390,34 @@ mod tests {
         let doubled = parallel_map(&items, |x| x * 2);
 
         assert_eq!(doubled, items.into_iter().map(|x| x * 2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn public_prune_empty_parent_dirs_cleans_group_without_removing_root() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("pji-api-prune-{}-{nanos}", std::process::id()));
+        let git = GitUrl::parse("git@gitlab.com:acme/platform/service.git").unwrap();
+        let repo_dir = Pji::repository_path(&root, &git);
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::remove_dir_all(&repo_dir).unwrap();
+
+        let removed = Pji::prune_empty_parent_dirs(&repo_dir, &root);
+
+        assert_eq!(
+            removed,
+            vec![
+                root.join("gitlab.com/acme/platform"),
+                root.join("gitlab.com/acme"),
+                root.join("gitlab.com"),
+            ]
+        );
+        assert!(root.exists());
+        assert!(!root.join("gitlab.com").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

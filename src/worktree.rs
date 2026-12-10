@@ -346,6 +346,18 @@ pub(crate) fn remove_worktree(
         return Err(stderr.to_string());
     }
 
+    // Clean up the default `<repo>.worktrees` container if removing this
+    // worktree left it empty.
+    if let Some(parent) = worktree_path.parent() {
+        let is_default_container = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".worktrees"));
+        if is_default_container {
+            let _ = crate::util::try_remove_empty_dir(parent);
+        }
+    }
+
     Ok(())
 }
 
@@ -704,6 +716,55 @@ locked
         assert!(!target_wt.join("secret.txt").exists());
         assert!(!target_wt.join("unignored.txt").exists());
         assert!(!target_wt.join("tracked.txt").exists());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn remove_worktree_cleans_up_empty_worktrees_container() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("pji-wt-remove-{}-{nanos}", std::process::id()));
+        let main_repo = base.join("demo");
+        std::fs::create_dir_all(&main_repo).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&main_repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(main_repo.join("README.md"), "hello").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let wt1 = add_worktree(&main_repo, "feat-1", None, true, None).unwrap();
+        let wt2 = add_worktree(&main_repo, "feat-2", None, true, None).unwrap();
+        let container = base.join("demo.worktrees");
+        assert!(container.is_dir());
+
+        remove_worktree(&main_repo, &wt1, false).unwrap();
+        assert!(!wt1.exists());
+        assert!(container.is_dir());
+
+        remove_worktree(&main_repo, &wt2, false).unwrap();
+        assert!(!wt2.exists());
+        assert!(!container.exists());
 
         std::fs::remove_dir_all(&base).unwrap();
     }

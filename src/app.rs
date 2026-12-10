@@ -382,6 +382,10 @@ impl PjiApp {
                 repo.dir.display()
             ));
         }
+        let removed_empty_dirs = Pji::prune_empty_parent_dirs(&repo.dir, &repo.root);
+        for dir in &removed_empty_dirs {
+            println!("🧹 Removed empty directory '{}'.", dir.display());
+        }
         self.pji
             .unregister_repository(&repo.git.original, &repo.root)?;
         self.pji
@@ -884,6 +888,7 @@ impl PjiApp {
 
         let mut freed = 0u64;
         let mut removed = 0usize;
+        let mut removed_empty_dirs = Vec::new();
         let mut failures = Vec::new();
         for entry in &selected {
             let repo = &entry.repo;
@@ -894,6 +899,7 @@ impl PjiApp {
                     continue;
                 }
             }
+            removed_empty_dirs.extend(Pji::prune_empty_parent_dirs(&repo.dir, &repo.root));
             if let Err(err) = self
                 .pji
                 .unregister_repository(&repo.git.original, &repo.root)
@@ -904,6 +910,9 @@ impl PjiApp {
             removed += 1;
             freed += entry.size_bytes.unwrap_or(0);
             println!("🗑️ {}", repo.dir.display());
+        }
+        for dir in &removed_empty_dirs {
+            println!("🧹 Removed empty directory '{}'.", dir.display());
         }
 
         // Persist whatever succeeded before reporting failures, so a partial
@@ -1009,14 +1018,19 @@ impl PjiApp {
             return Ok(());
         }
 
+        let mut removed_empty_dirs = Vec::new();
         for repo in &report.missing {
             self.pji
                 .unregister_repository(&repo.git.original, &repo.root)
                 .with_context(|| format!("failed to unregister '{}'", repo.dir.display()))?;
+            removed_empty_dirs.extend(Pji::prune_empty_parent_dirs(&repo.dir, &repo.root));
         }
         self.pji
             .save()
             .context("failed to save pji metadata after unregistering missing repositories")?;
+        for dir in &removed_empty_dirs {
+            println!("🧹 Removed empty directory '{}'.", dir.display());
+        }
         Self::success_message(&format!(
             "Unregistered {}.",
             Self::repo_count(report.missing.len())
